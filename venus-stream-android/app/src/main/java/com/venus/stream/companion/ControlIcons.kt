@@ -40,6 +40,7 @@ internal object ControlIcons {
     val Forward = lineIcon("前进", "M16,4 L20,8 L16,12 M20,8 H10 Q4,8 4,14 Q4,20 10,20 H15")
     val Seek = lineIcon("进度", "M4,12 H20 M7,9 L4,12 L7,15 M17,9 L20,12 L17,15 M12,7 V17")
     val Speed = lineIcon("倍速", "M4,17 A8,8 0 1,1 20,17 M12,14 L16,9 M8,18 H16")
+    val Equalizer = lineIcon("听感", "M5,9 V15 M9.5,5 V19 M14.5,8 V16 M19,10 V14")
     val Fit = lineIcon("适应画面", "M4,6 H20 V18 H4 Z M7,9 H17 V15 H7 Z")
     val Fill = lineIcon("填满画面", "M4,6 H20 V18 H4 Z M8,14 L16,10 M12,10 H16 V13")
     val Sort = lineIcon("排序", "M4,6 H16 M4,12 H13 M4,18 H10 M19,10 V20 M16,17 L19,20 L22,17")

@@ -33,7 +33,7 @@ import org.springframework.stereotype.Service;
 import org.springframework.web.server.ResponseStatusException;
 
 /**
- * 阅读器内容服务：统一负责 ZIP/CBZ 漫画、单张图片与 TXT/MD 文本的文件读取与解析。
+ * 阅读器内容服务：统一负责 ZIP/CBZ/EPUB 漫画、单张图片与 TXT/MD 文本的文件读取与解析。
  *
  * <p>架构位置：Spring {@code @Service}，是 {@link ReaderController} 与磁盘之间的唯一通道：Controller
  * 只传 id/版本/页面 id，本类经 {@link MediaIndex} 与 {@link LibraryFiles} 拿到已校验的真实路径，
@@ -118,7 +118,7 @@ final class ReaderContent {
             if (cached != null) return cached;
         }
         // 未命中则解析压缩包，随后写回缓存。
-        Archive archive = readArchive(source.path());
+        Archive archive = readArchive(source);
         synchronized (archives) {
             archives.put(key, archive);
             // LRU：accessOrder 的 LinkedHashMap，超过 12 份时淘汰最久未用的一项，限制常驻内存。
@@ -134,17 +134,17 @@ final class ReaderContent {
      * 若存在图片且其余条目全是图片/文件夹/文本/常见元数据（xml/nfo/opf），则 imageArchive=true，
      * 由 Controller 判为 comic 连续翻页；否则为混合内容，判为 archive 先展示内部目录。
      *
-     * @param path 压缩包真实路径。
+     * @param source 压缩包对应的文件和索引信息。
      * @return Archive：解析所用编码、排序后的条目、图片页列表、是否纯图片漫画包。
      * @throws IOException 条目过多、路径非法/重复或压缩包损坏。
      */
-    private Archive readArchive(Path path) throws IOException {
+    private Archive readArchive(Source source) throws IOException {
         List<Entry> rows = new ArrayList<>();
         // 已见过的规范路径集合：配合 safePath 结果做去重，防同名条目互相覆盖。
         Set<String> paths = new HashSet<>();
         Charset encoding;
         // openArchive 依次尝试 UTF-8/GB18030/IBM437 解码条目名，返回记录所用编码的 ZipFile。
-        try (ZipFile zip = openArchive(path)) {
+        try (ZipFile zip = openArchive(source.path())) {
             // 记录所用字符集，后续按同一方式查找条目。
             // 实际生效的条目名编码随 Archive 返回，image() 再用它打开同一压缩包，避免中文名 getEntry 查不到。
             encoding = zip instanceof NamedZip named ? named.encoding : StandardCharsets.UTF_8;
@@ -173,6 +173,7 @@ final class ReaderContent {
                 String id = UUID.nameUUIDFromBytes(clean.getBytes(StandardCharsets.UTF_8)).toString();
                 rows.add(new Entry(id, clean, leaf, kind, entry.isDirectory() ? 0 : entry.getSize()));
             }
+            if (source.item().format().equals("epub")) return EpubComic.read(zip, encoding, rows);
         }
         Comparator<String> names = MediaNames.order();
         // 按「逐段自然序 + 完整路径」排序，保证漫画页顺序符合文件名直觉且稳定可复现。
@@ -183,7 +184,9 @@ final class ReaderContent {
         boolean imageArchive = !pages.isEmpty() && rows.stream().allMatch(e ->
                 e.kind().equals("image") || e.kind().equals("folder") || e.kind().equals("text")
                         || Set.of("xml", "nfo", "opf").contains(LibraryFiles.extension(e.name())));
-        return new Archive(encoding, List.copyOf(rows), pages, imageArchive);
+        Entry cover = pages.stream().filter(e -> e.name().toLowerCase(Locale.ROOT).startsWith("cover."))
+                .findFirst().orElse(pages.isEmpty() ? null : pages.getFirst());
+        return new Archive(encoding, List.copyOf(rows), pages, imageArchive, cover);
     }
 
     /**
@@ -275,7 +278,7 @@ final class ReaderContent {
      * 读取图片或漫画页字节，必要时生成缩略图。
      *
      * <p>单张图片（pageId 为 null）直接读文件；压缩包按 pageId 在合法 pages 里查找，thumbnail 且
-     * pageId 为 null 时优先取 cover.* 封面、否则取首页。所有读取经 bounded 卡住 MAX_IMAGE_BYTES，
+     * pageId 为 null 时优先取封面、否则取首页。所有读取经 bounded 卡住 MAX_IMAGE_BYTES，
      * 再用文件头识别类型；损坏或未识别格式返回 422。缩略图走 preview 做子采样与等比缩放（长边 384），
      * 生成失败则回退原图。
      *
@@ -295,11 +298,9 @@ final class ReaderContent {
         // 压缩包：先取解析结果，再在合法 pages 中定位页面。
         } else if (source.item().kind().equals("archive")) {
             Archive archive = archive(source);
-            // 缩略图且未指定页：优先找 cover.* 封面，找不到回退第一张图片页（长条/多页漫画取首页）。
+            // 封面使用解析结果；翻页只允许访问清单中列出的图片。
             Entry page = pageId == null && thumbnail
-                    ? archive.pages().stream().filter(e -> e.name().toLowerCase(Locale.ROOT).startsWith("cover."))
-                        .findFirst().orElse(archive.pages().isEmpty() ? null : archive.pages().getFirst())
-                    // 普通翻页：只接受 UUID 命中合法 pages 的条目，客户端无法借 pageId 读包内任意文件。
+                    ? archive.cover()
                     : archive.pages().stream().filter(entry -> entry.id().equals(pageId)).findFirst().orElse(null);
             // 未找到页面（无图片或 pageId 伪造）一律 404。
             if (page == null) throw error(HttpStatus.NOT_FOUND, "找不到图片页。");
@@ -480,7 +481,7 @@ final class ReaderContent {
      * @return 读到的字节数组。
      * @throws ResponseStatusException 422：大小超限；409：读取长度与声明不符（文件在读取中变化）。
      */
-    private static byte[] bounded(InputStream input, long size, int limit, String message) throws IOException {
+    static byte[] bounded(InputStream input, long size, int limit, String message) throws IOException {
         // 先按声明大小拦截，负数或超限直接拒绝，避免打开超大文件。
         if (size < 0 || size > limit) throw error(HttpStatus.UNPROCESSABLE_CONTENT, message);
         // 多读 1 字节用于判定是否超限，不把整个文件读入内存。
@@ -507,8 +508,8 @@ final class ReaderContent {
     }
     /** 压缩包条目：派生 UUID、规范路径、显示名、类别、字节大小（目录为 0）。 */
     record Entry(String id, String path, String name, String kind, long sizeBytes) { }
-    /** 压缩包解析结果：条目名编码、排序后条目、图片页列表、是否为纯图片漫画包。 */
-    record Archive(Charset encoding, List<Entry> entries, List<Entry> pages, boolean imageArchive) { }
+    /** 压缩包解析结果：条目名编码、展示条目、图片页列表、是否使用漫画模式及封面。 */
+    record Archive(Charset encoding, List<Entry> entries, List<Entry> pages, boolean imageArchive, Entry cover) { }
     /** 图片数据：字节与 MIME 类型（缩略图为 image/jpeg）。 */
     record ImageData(byte[] bytes, String type) { }
     /** 文本文档：解码后正文、生效编码、总码点数。 */

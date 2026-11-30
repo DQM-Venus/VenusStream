@@ -22,7 +22,7 @@ import org.springframework.web.bind.annotation.RestController;
 import static com.venus.stream.media.ReaderContent.error;
 
 /**
- * 阅读器 REST 控制器：为 ZIP/CBZ 漫画、单张图片与 TXT/MD 文本提供清单、画廊、页面、缩略图、
+ * 阅读器 REST 控制器：为 ZIP/CBZ/EPUB 漫画、单张图片与 TXT/MD 文本提供清单、画廊、页面、缩略图、
  * 文本分块与阅读进度等接口。
  *
  * <p>架构位置：Spring {@code @RestController}；依赖 {@link ReaderContent} 完成全部文件读取（压缩包
@@ -63,14 +63,14 @@ final class ReaderController {
     /**
      * GET /api/reader/{id}：返回阅读器清单（标题、格式、模式、版本与条目列表）。
      *
-     * <p>archive 类型会先读取压缩包：CBZ 且无可读图片直接 422；纯图片包判为 comic 连续翻页，
+     * <p>archive 类型会先读取压缩包：CBZ 或 EPUB 缺少可读漫画页时返回 422；纯图片包和图片型 EPUB 使用漫画模式，
      * 混合内容判为 archive 先展示内部目录。mode 决定前端用哪种浏览方式。
      *
      * <p>鉴权：沿用全局安全配置（本类无方法级鉴权注解）；幂等性：GET 只读、可重复调用。
      *
      * @param id 阅读文件媒体 id。
      * @return 200 OK + Manifest（含供后续请求校验的 revision），no-store。
-     * @throws ResponseStatusException 404：id 不可读或文件已移动；422：CBZ 内无可读图片。
+     * @throws ResponseStatusException 404：id 不可读或文件已移动；422：漫画包没有可读图片页或格式无效。
      */
     @GetMapping("/api/reader/{id}")
     ResponseEntity<Manifest> manifest(@PathVariable String id) throws IOException {
@@ -86,7 +86,7 @@ final class ReaderController {
             if (item.format().equals("cbz") && archive.pages().isEmpty()) {
                 throw error(HttpStatus.UNPROCESSABLE_CONTENT, "这个漫画包没有可读图片。");
             }
-            // 纯图片包（或 .cbz）按 comic 连续翻页；混合内容按 archive 先展示内部目录。
+            // 纯图片包、CBZ 与图片型 EPUB 连续翻页；混合 ZIP 先展示内部目录。
             mode = item.format().equals("cbz") || archive.imageArchive() ? "comic" : "archive";
             entries = archive.entries();
         }

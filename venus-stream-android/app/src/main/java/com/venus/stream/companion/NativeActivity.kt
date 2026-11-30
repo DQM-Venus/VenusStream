@@ -39,7 +39,9 @@ import androidx.compose.material.icons.filled.*
 import androidx.compose.material3.*
 import androidx.compose.material3.adaptive.navigationsuite.NavigationSuiteScaffold
 import androidx.compose.runtime.*
+import androidx.compose.runtime.saveable.SaveableStateHolder
 import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.runtime.saveable.rememberSaveableStateHolder
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -116,6 +118,7 @@ class NativeActivity : ComponentActivity() {
         } ?: VideoOrientation.Automatic
         setContent {
             VenusTheme {
+                val favoriteState = rememberSaveableStateHolder()
                 val player = model.player
                 val videoVisible = model.showPlayer && player?.audio == false
                 LaunchedEffect(videoVisible, inPip) {
@@ -138,7 +141,7 @@ class NativeActivity : ComponentActivity() {
                     }
                     model.api == null -> PairScreen(model, pendingLink,
                         { pendingLink = null }, { scan() }, model::pair)
-                    else -> LibraryScreen(model, ::play, pendingLink, { pendingLink = null })
+                    else -> LibraryScreen(model, ::play, pendingLink, { pendingLink = null }, favoriteState)
                 }
             }
         }
@@ -385,7 +388,8 @@ private fun Section.icon(): ImageVector = when (this) {
 }
 
 @Composable
-private fun LibraryScreen(model: LibraryModel, play: (LibraryEntry) -> Unit, pending: String?, clear: () -> Unit) {
+private fun LibraryScreen(model: LibraryModel, play: (LibraryEntry) -> Unit, pending: String?, clear: () -> Unit,
+                          favoriteState: SaveableStateHolder) {
     val chosen = model.selected
     val player = model.player
     val showNavigation = chosen == null
@@ -396,10 +400,15 @@ private fun LibraryScreen(model: LibraryModel, play: (LibraryEntry) -> Unit, pen
                 Column(Modifier.fillMaxSize().statusBarsPadding().navigationBarsPadding()) {
                     Row(Modifier.weight(1f).fillMaxWidth()) {
                         if (showNavigation || split) {
+                            val width = Modifier.weight(if (split && chosen != null) .56f else 1f)
                             if (model.section == Section.Settings) {
                                 SettingsScreen(model, Modifier.weight(1f), pending, clear)
+                            } else if (model.section == Section.Favorites) {
+                                favoriteState.SaveableStateProvider(model.favoriteCategory.key) {
+                                    FavoritesScreen(model, width)
+                                }
                             } else {
-                                BrowseScreen(model, Modifier.weight(if (split && chosen != null) .56f else 1f))
+                                BrowseScreen(model, width)
                             }
                         }
                         if (chosen != null && (split || !showNavigation)) {
@@ -463,7 +472,7 @@ private fun BrowseScreen(model: LibraryModel, modifier: Modifier) {
                         keyboardActions = KeyboardActions(onSearch = { model.search(searchText) }),
                         modifier = Modifier.fillMaxWidth().widthIn(max = 540.dp), singleLine = true)
                 }
-                if (section == Section.History || section == Section.Favorites) {
+                if (section == Section.History) {
                     Row {
                         IconControl(Icons.Default.FavoriteBorder, "收藏", { model.navigate(Section.Favorites) },
                             tint = if (section == Section.Favorites) Amber else Muted)
@@ -561,7 +570,7 @@ private fun EntryItem(model: LibraryModel, item: LibraryEntry, modifier: Modifie
 }
 
 @Composable
-private fun EntryLabel(item: LibraryEntry, modifier: Modifier) {
+internal fun EntryLabel(item: LibraryEntry, modifier: Modifier) {
     Column(modifier, verticalArrangement = Arrangement.spacedBy(3.dp)) {
         Text(item.title, style = MaterialTheme.typography.bodyLarge, maxLines = 2, overflow = TextOverflow.Ellipsis)
         val summary = when {
@@ -580,7 +589,7 @@ private fun EntryLabel(item: LibraryEntry, modifier: Modifier) {
 }
 
 @Composable
-private fun Artwork(model: LibraryModel, item: LibraryEntry, modifier: Modifier = Modifier) {
+internal fun Artwork(model: LibraryModel, item: LibraryEntry, modifier: Modifier = Modifier) {
     val bitmap by produceState<android.graphics.Bitmap?>(null, item.id, model.api) {
         value = if (item.kind in setOf("video", "image", "archive")) model.cover(item.id, item.readable) else null
     }

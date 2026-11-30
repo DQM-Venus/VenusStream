@@ -1,5 +1,6 @@
 package com.venus.stream.media;
 
+import java.io.ByteArrayInputStream;
 import java.io.IOException;
 import java.io.ByteArrayOutputStream;
 import java.awt.image.BufferedImage;
@@ -488,6 +489,172 @@ class MediaApiTests {
             assertThat(read(request("GET", "/api/me/reading", null)).path("items").toString()).contains(textId, comicId);
         } finally {
             for (Path path : List.of(comic, mixed, text, bad, picture)) Files.deleteIfExists(path);
+        }
+    }
+
+    @Test
+    void favoritesFilterBeforePagingAndRefreshArchiveClassification() throws Exception {
+        Path folder = Files.createDirectories(root().resolve("shelf-categories"));
+        Path comic = folder.resolve("shelf-comic.zip");
+        Path mixed = folder.resolve("shelf-mixed.zip");
+        Path video = folder.resolve("shelf-video.mp4");
+        Path audio = folder.resolve("shelf-audio.flac");
+        var paths = new java.util.ArrayList<>(List.of(comic, mixed, video, audio));
+        var favoriteIds = new java.util.ArrayList<String>();
+        var picture = new ByteArrayOutputStream();
+        ImageIO.write(new BufferedImage(30, 46, BufferedImage.TYPE_INT_RGB), "png", picture);
+        try {
+            try (var zip = new ZipOutputStream(Files.newOutputStream(comic))) {
+                addReaderEntry(zip, "1.png", picture.toByteArray());
+            }
+            try (var zip = new ZipOutputStream(Files.newOutputStream(mixed))) {
+                addReaderEntry(zip, "1.png", picture.toByteArray());
+                addReaderEntry(zip, "1.flac", SAMPLE);
+            }
+            Files.write(video, SAMPLE);
+            Files.write(audio, SAMPLE);
+            for (int i = 0; i < 36; i++) {
+                Path novel = folder.resolve("shelf-novel-" + i + ".txt");
+                paths.add(novel);
+                Files.writeString(novel, "小说验收样例");
+            }
+            triggerScan();
+            assertThat(finishScan().path("state").asString()).isEqualTo("complete");
+            var catalog = read(request("GET", "/api/catalog?includeReadable=true&q=shelf-&size=100", null));
+            var ids = new java.util.HashMap<String, String>();
+            for (JsonNode item : catalog.path("items")) ids.put(item.path("title").asString(), item.path("id").asString());
+            assertThat(ids).hasSize(paths.size());
+            String base = "/api/me/favorites";
+            for (Path path : paths) {
+                String id = ids.get(path.getFileName().toString().replaceFirst("\\.[^.]+$", ""));
+                assertThat(write("PUT", base + "/" + id, "{}").statusCode()).isEqualTo(204);
+                favoriteIds.add(id);
+            }
+            String comicId = ids.get("shelf-comic");
+            String mixedId = ids.get("shelf-mixed");
+            assertThat(read(request("GET", base + "?includeReadable=true&size=36", null)).path("items").toString())
+                    .doesNotContain(comicId);
+            var comics = awaitFavoriteClassification(base + "?category=comic&size=36");
+            assertThat(comics.path("items").toString()).contains(comicId).doesNotContain(mixedId);
+            assertThat(read(request("GET", base + "?category=novel&size=3", null)).path("total").asInt()).isEqualTo(36);
+            assertThat(read(request("GET", base + "?category=video", null)).path("items").toString())
+                    .contains(ids.get("shelf-video")).doesNotContain(ids.get("shelf-audio"));
+            assertThat(read(request("GET", base + "?category=audio", null)).path("items").toString())
+                    .contains(ids.get("shelf-audio")).doesNotContain(ids.get("shelf-video"));
+            assertThat(request("GET", base + "?category=unknown", null).statusCode()).isEqualTo(400);
+
+            try (var zip = new ZipOutputStream(Files.newOutputStream(mixed))) {
+                addReaderEntry(zip, "漫画页.png", picture.toByteArray());
+            }
+            triggerScan();
+            assertThat(finishScan().path("state").asString()).isEqualTo("complete");
+            assertThat(awaitFavoriteClassification(base + "?category=comic").path("items").toString()).contains(mixedId);
+            assertThat(write("DELETE", base + "/" + comicId, "").statusCode()).isEqualTo(204);
+            assertThat(awaitFavoriteClassification(base + "?category=comic").path("items").toString()).doesNotContain(comicId);
+        } finally {
+            for (String id : favoriteIds) write("DELETE", "/api/me/favorites/" + id, "");
+            for (Path path : paths) Files.deleteIfExists(path);
+            Files.deleteIfExists(folder);
+        }
+    }
+
+    private JsonNode awaitFavoriteClassification(String url) throws Exception {
+        for (int attempt = 0; attempt < 80; attempt++) {
+            var response = request("GET", url, null);
+            assertThat(response.statusCode()).isEqualTo(200);
+            JsonNode shelf = read(response);
+            if (!shelf.path("classificationPending").asBoolean()) return shelf;
+            Thread.sleep(30);
+        }
+        throw new AssertionError("收藏漫画包未完成识别。");
+    }
+
+    @Test
+    void opensEpubComicInSpineOrderAndKeepsItsProgress() throws Exception {
+        Path comic = root().resolve("reader-epub-comic.epub");
+        var output = new ByteArrayOutputStream();
+        ImageIO.write(new BufferedImage(48, 64, BufferedImage.TYPE_INT_RGB), "png", output);
+        byte[] pageBytes = output.toByteArray();
+        output.reset();
+        ImageIO.write(new BufferedImage(70, 50, BufferedImage.TYPE_INT_RGB), "png", output);
+        byte[] coverBytes = output.toByteArray();
+
+        try {
+            try (var zip = new ZipOutputStream(Files.newOutputStream(comic))) {
+                addReaderEntry(zip, "mimetype", "application/epub+zip".getBytes(StandardCharsets.UTF_8));
+                addReaderEntry(zip, "META-INF/container.xml", """
+                        <container xmlns="urn:oasis:names:tc:opendocument:xmlns:container">
+                          <rootfiles><rootfile full-path="OPS/%E6%BC%AB%E7%94%BB.opf"/></rootfiles>
+                        </container>
+                        """.getBytes(StandardCharsets.UTF_8));
+                addReaderEntry(zip, "OPS/漫画.opf", """
+                        <package xmlns="http://www.idpf.org/2007/opf">
+                          <manifest>
+                            <item id="second" href="pages/p1.svg" media-type="image/svg+xml"/>
+                            <item id="first" href="pages/p9.xhtml" media-type="application/xhtml+xml"/>
+                            <item id="repeat" href="images/1.png" media-type="image/png"/>
+                            <item id="cover" href="images/art.png" media-type="image/png" properties="cover-image"/>
+                          </manifest>
+                          <spine><itemref idref="first"/><itemref idref="second"/>
+                            <itemref idref="repeat"/><itemref idref="cover" linear="no"/>
+                          </spine>
+                        </package>
+                        """.getBytes(StandardCharsets.UTF_8));
+                addReaderEntry(zip, "OPS/pages/p9.xhtml", """
+                        <!DOCTYPE html SYSTEM "file:///venus-unavailable-test.dtd">
+                        <html xmlns="http://www.w3.org/1999/xhtml"><body>
+                          <img src="../images/%E7%AC%AC%209.png"/>
+                          <img src="file:///not-a-comic-page.png"/>
+                        </body></html>
+                        """.getBytes(StandardCharsets.UTF_8));
+                addReaderEntry(zip, "OPS/pages/p1.svg", """
+                        <svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink">
+                          <image xlink:href="../images/1.png"/>
+                        </svg>
+                        """.getBytes(StandardCharsets.UTF_8));
+                addReaderEntry(zip, "OPS/images/1.png", pageBytes);
+                addReaderEntry(zip, "OPS/images/第 9.png", pageBytes);
+                addReaderEntry(zip, "OPS/images/art.png", coverBytes);
+                addReaderEntry(zip, "OPS/images/未使用.png", pageBytes);
+            }
+
+            triggerScan();
+            assertThat(finishScan().path("state").asString()).isEqualTo("complete");
+            String id = readerId("reader-epub-comic");
+            String url = "/api/reader/" + id;
+            JsonNode manifest = read(request("GET", url, null));
+            assertThat(manifest.path("format").asString()).isEqualTo("epub");
+            assertThat(manifest.path("mode").asString()).isEqualTo("comic");
+            var entries = manifest.path("entries");
+            assertThat(entries.size()).isEqualTo(3);
+            assertThat(List.of(entries.path(0).path("name").asString(), entries.path(1).path("name").asString(),
+                    entries.path(2).path("name").asString())).containsExactly("第 9.png", "1.png", "1.png");
+            String last = entries.path(2).path("id").asString();
+            assertThat(last).isNotEqualTo(entries.path(1).path("id").asString());
+            assertThat(request("GET", url + "/pages/" + last, null).body()).isEqualTo(pageBytes);
+
+            var thumbnail = request("GET", url + "/thumbnail", null);
+            assertThat(header(thumbnail, "Content-Type")).isEqualTo("image/jpeg");
+            assertThat(ImageIO.read(new ByteArrayInputStream(thumbnail.body())).getWidth()).isEqualTo(70);
+            var download = request("GET", url + "/download", null);
+            assertThat(download.statusCode()).isEqualTo(200);
+            assertThat(header(download, "Content-Disposition")).contains("attachment", "reader-epub-comic.epub");
+            assertThat(download.body()).isEqualTo(Files.readAllBytes(comic));
+
+            String progress = "/api/me/reading/" + id;
+            var saved = json.createObjectNode().put("revision", manifest.path("revision").asString()).put("pageId", last);
+            assertThat(write("PUT", progress, saved.toString()).statusCode()).isEqualTo(204);
+            assertThat(read(request("GET", progress, null)).path("pageId").asString()).isEqualTo(last);
+            String favorite = "/api/me/favorites/" + id;
+            assertThat(write("PUT", favorite, "{}").statusCode()).isEqualTo(204);
+            try {
+                var comics = awaitFavoriteClassification("/api/me/favorites?category=comic");
+                assertThat(comics.path("items").toString()).contains(id);
+            } finally {
+                write("DELETE", favorite, "");
+            }
+        } finally {
+            Files.deleteIfExists(comic);
         }
     }
 

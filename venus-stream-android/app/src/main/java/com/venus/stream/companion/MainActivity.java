@@ -347,8 +347,8 @@ public final class MainActivity extends Activity {
             time.setText(timestamp(position) + " / " + timestamp(duration));
         }
         String active = captionAt(position);
-        if (active.isEmpty() && !isInPictureInPictureMode()) {
-            active = selectedCaption == null || selectedCaption.isEmpty() ? "字幕已关闭" : "等待下一句";
+        if (active.isEmpty() && !isInPictureInPictureMode() && (selectedCaption == null || selectedCaption.isEmpty())) {
+            active = "字幕已关闭";
         }
         if (!active.contentEquals(caption.getText())) caption.setText(active);
     }

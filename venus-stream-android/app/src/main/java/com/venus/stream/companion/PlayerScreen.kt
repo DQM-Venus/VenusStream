@@ -218,6 +218,25 @@ private fun PlaybackSettings(now: NowPlaying, orientation: VideoOrientation,
                              openOriginal: () -> Unit, close: () -> Unit) {
     LazyColumn(Modifier.fillMaxWidth().heightIn(max = 480.dp), contentPadding = PaddingValues(24.dp, 0.dp, 24.dp, 24.dp)) {
         item { Text("播放设置", style = MaterialTheme.typography.headlineSmall, modifier = Modifier.padding(bottom = 12.dp)) }
+        if (now.audio) item {
+            Text("听感", color = Muted)
+            Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(7.dp)) {
+                AudioListeningMode.entries.forEach { mode ->
+                    FilterChip(now.listeningMode == mode, { now.selectListeningMode(mode) }, { Text(mode.label) },
+                        enabled = now.player != null)
+                }
+            }
+            val caption = now.listeningModeError.ifEmpty {
+                when (now.listeningMode) {
+                    AudioListeningMode.ORIGINAL -> "保留录音的声道和动态"
+                    AudioListeningMode.SOFT -> "轻压刺耳的齿音"
+                    AudioListeningMode.NIGHT -> "压低突然变响的声音"
+                }
+            }
+            Text(caption, style = MaterialTheme.typography.bodySmall,
+                color = if (now.listeningModeError.isEmpty()) Muted else MaterialTheme.colorScheme.error,
+                modifier = Modifier.padding(bottom = 8.dp))
+        }
         if (!now.audio) {
             if (now.canOpenOriginal) item { OriginalPlaybackButton(openOriginal) }
             item {

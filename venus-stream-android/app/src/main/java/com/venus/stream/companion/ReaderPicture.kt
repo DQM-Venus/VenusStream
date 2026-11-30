@@ -5,6 +5,7 @@ package com.venus.stream.companion
 import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
+import android.graphics.ColorFilter
 import android.graphics.ImageDecoder
 import android.graphics.Movie
 import android.graphics.Paint
@@ -91,10 +92,12 @@ internal fun decodeReaderImage(bytes: ByteArray, original: Boolean): ReaderImage
 }
 
 internal enum class ReaderZoom { In, Out, Reset }
+internal const val MAX_LONG_PAGE_HEIGHT = 200_000
 
 @Composable
 internal fun ReaderPicture(book: ReadManifest, page: ReadEntry, data: ReaderData, original: Boolean,
                            modifier: Modifier, long: Boolean = false, playing: Boolean,
+                           decodeVisible: Boolean = playing, contrast: ColorFilter? = null, sharpened: Modifier = Modifier,
                            visibleY: (() -> IntRange?)? = null,
                            zoomCommand: Pair<Int, ReaderZoom>? = null, onZoom: (Boolean) -> Unit = {},
                            onTap: (Int) -> Unit) {
@@ -110,7 +113,7 @@ internal fun ReaderPicture(book: ReadManifest, page: ReadEntry, data: ReaderData
     LaunchedEffect(page.id, original, retry) {
         error = ""
         try {
-            val loaded = data.picture(book, page, original)
+            val loaded = data.regionTiles.visible { data.picture(book, page, original) }
             val animation = if (loaded is ReaderImage.Animation) withContext(Dispatchers.IO) {
                 animationDrawable(loaded)
             } else null
@@ -132,7 +135,7 @@ internal fun ReaderPicture(book: ReadManifest, page: ReadEntry, data: ReaderData
         val picture = image
         val ratio = picture?.ratio ?: data.proportion(page)
         val density = LocalDensity.current
-        val pageWidth = if (long) minOf(maxWidth, with(density) { 200_000.toDp() } * ratio) else maxWidth
+        val pageWidth = if (long) minOf(maxWidth, with(density) { MAX_LONG_PAGE_HEIGHT.toDp() } * ratio) else maxWidth
         val viewportWidth = with(density) { pageWidth.toPx() }
         val viewportHeight = if (long) viewportWidth / ratio else with(density) { maxHeight.toPx() }
         val viewport = if (long) Modifier.width(pageWidth).aspectRatio(ratio) else Modifier.fillMaxSize()
@@ -192,7 +195,8 @@ internal fun ReaderPicture(book: ReadManifest, page: ReadEntry, data: ReaderData
                     val paint = remember { Paint(Paint.FILTER_BITMAP_FLAG) }
                     val destination = remember { RectF() }
                     val clip = remember { Rect() }
-                    Canvas(Modifier.fillMaxSize()) {
+                    Canvas(Modifier.fillMaxSize().then(sharpened)) {
+                        paint.colorFilter = contrast
                         val factor = minOf(size.width / picture.width, size.height / picture.height) * scale
                         val left = (size.width - picture.width * factor) / 2 + pan.x
                         val top = (size.height - picture.height * factor) / 2 + pan.y
@@ -215,17 +219,21 @@ internal fun ReaderPicture(book: ReadManifest, page: ReadEntry, data: ReaderData
                 }
                 is ReaderImage.Animation -> AndroidView(
                     factory = ::ReaderAnimationView,
-                    modifier = Modifier.fillMaxSize().then(if (scale <= 1.01f) Modifier else Modifier.graphicsLayer {
+                    modifier = Modifier.fillMaxSize().then(sharpened).then(if (scale <= 1.01f) Modifier else Modifier.graphicsLayer {
                         scaleX = scale
                         scaleY = scale
                         translationX = pan.x
                         translationY = pan.y
                     }),
                     onRelease = { it.bind(null, false) },
-                    update = { it.bind(drawable, playing) }
+                    update = {
+                        it.bind(drawable, playing)
+                        it.colorFilter = contrast
+                    }
                 )
                 is RegionImage -> key(picture, retry) {
-                    RegionPicture(picture, original, scale, pan, playing, visibleY) { retry++ }
+                    RegionPicture(picture, original, scale, pan, decodeVisible, visibleY, data.regionTiles,
+                        contrast, sharpened) { retry++ }
                 }
                 null -> if (error.isEmpty()) CircularProgressIndicator(Modifier.size(25.dp))
                     else ReaderError(error) { retry++ }
@@ -288,6 +296,7 @@ private class ReaderAnimationView(context: Context) : ImageView(context) {
 
 private class LegacyGifDrawable(private val movie: Movie) : Drawable(), Animatable {
     private val refresh = Runnable { invalidateSelf() }
+    private val paint = Paint(Paint.FILTER_BITMAP_FLAG)
     private var startedAt = 0L
     private var running = false
 
@@ -312,13 +321,16 @@ private class LegacyGifDrawable(private val movie: Movie) : Drawable(), Animatab
         val saved = canvas.save()
         canvas.translate(bounds.left.toFloat(), bounds.top.toFloat())
         canvas.scale(bounds.width().toFloat() / movie.width(), bounds.height().toFloat() / movie.height())
-        movie.draw(canvas, 0f, 0f)
+        movie.draw(canvas, 0f, 0f, paint.takeIf { it.colorFilter != null })
         canvas.restoreToCount(saved)
         if (running) scheduleSelf(refresh, SystemClock.uptimeMillis() + 16)
     }
 
     override fun setAlpha(alpha: Int) = Unit
-    override fun setColorFilter(colorFilter: android.graphics.ColorFilter?) = Unit
+    override fun setColorFilter(colorFilter: ColorFilter?) {
+        paint.colorFilter = colorFilter
+        invalidateSelf()
+    }
     @Deprecated("兼容 Android 8 的 Drawable 接口")
     override fun getOpacity() = android.graphics.PixelFormat.TRANSLUCENT
 }

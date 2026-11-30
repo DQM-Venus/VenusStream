@@ -21,6 +21,26 @@ $pendingJar = Join-Path (Split-Path -Parent $jar) 'venus-stream-server-0.2.0.nex
 $appData = Join-Path $env:LOCALAPPDATA 'VenusStream'
 $log = Join-Path $appData 'venusstream-0.2.0.log'
 
+function Assert-VenusReleaseJar([string]$path) {
+    if (-not (Test-Path -LiteralPath $path -PathType Leaf)) {
+        throw "找不到 VenusStream 发布包：$path"
+    }
+
+    $buildHint = '请在 venus-stream-server 目录执行 .\mvnw.cmd verify -Prelease 后重试。'
+    Add-Type -AssemblyName System.IO.Compression.FileSystem
+    try {
+        $archive = [IO.Compression.ZipFile]::OpenRead($path)
+    } catch [IO.InvalidDataException] {
+        throw "VenusStream 发布包已损坏：$path。$buildHint"
+    }
+    try {
+        if (!$archive.GetEntry('org/springframework/boot/loader/launch/JarLauncher.class') -or
+            !$archive.GetEntry('BOOT-INF/classes/com/venus/stream/VenusStreamApplication.class')) {
+            throw "该 JAR 缺少 VenusStream 启动入口：$path。$buildHint"
+        }
+    } finally { $archive.Dispose() }
+}
+
 function Get-VenusProcess {
     $listener = Get-NetTCPConnection -LocalPort $port -State Listen -ErrorAction SilentlyContinue |
         Where-Object { $_.LocalAddress -in '127.0.0.1', '0.0.0.0', '::1', '::' } |
@@ -70,14 +90,14 @@ try {
         if ($running) {
             throw '新版已准备好。请先双击结束VenusStream.cmd，再双击启动文件。'
         }
+        Assert-VenusReleaseJar $pendingJar
         if (Test-Path -LiteralPath $jar -PathType Leaf) {
             [IO.File]::Replace($pendingJar, $jar, [NullString]::Value)
         } else {
             [IO.File]::Move($pendingJar, $jar)
         }
-    }
-    if (-not (Test-Path -LiteralPath $jar -PathType Leaf)) {
-        throw "找不到 VenusStream 发布包：$jar"
+    } elseif (-not $running) {
+        Assert-VenusReleaseJar $jar
     }
 
     # 重新读取当前 Windows 用户保存的设置，兼容早于配置启动的资源管理器。
@@ -112,6 +132,7 @@ try {
     }
 
     $webRetired = $env:VENUS_WEB_RETIRED -eq 'true' -or [Environment]::GetEnvironmentVariable('VENUS_WEB_RETIRED', 'User') -eq 'true'
+    $launched = $null
     if (-not $running) {
         $javaw = $null
         if ($env:JAVA_HOME) {
@@ -138,23 +159,39 @@ try {
                 $arguments += ('"--venus.previous-library-root=' + $change.previous.Replace('\', '/') + '"')
             }
         }
-        Start-Process -FilePath $javaw -ArgumentList $arguments -WorkingDirectory $appData -WindowStyle Hidden
+        $launched = Start-Process -FilePath $javaw -ArgumentList $arguments -WorkingDirectory $appData -WindowStyle Hidden -PassThru
         Write-Host '正在启动 VenusStream，请稍候。'
     }
 
     $ready = $false
+    # 本机就绪检查直接连接回环地址，避免被系统代理转发。
+    Add-Type -AssemblyName System.Net.Http
+    $handler = [Net.Http.HttpClientHandler]::new()
+    $handler.UseProxy = $false
+    $handler.AllowAutoRedirect = $false
+    $client = [Net.Http.HttpClient]::new($handler)
+    $client.Timeout = [TimeSpan]::FromSeconds(2)
     $timer = [Diagnostics.Stopwatch]::StartNew()
-    while ($timer.Elapsed.TotalSeconds -lt 25) {
-        try {
-            $session = Invoke-RestMethod -Uri ($url + 'api/auth/session') -TimeoutSec 1
-            if ($session.local -eq $true -and $session.csrf) {
-                $ready = $true
-                break
+    try {
+        while ($timer.Elapsed.TotalSeconds -lt 25) {
+            if ($launched -and $launched.HasExited) {
+                throw "VenusStream 启动进程已退出（退出码 $($launched.ExitCode)）。请查看日志：$log"
             }
-        } catch {
-            # 服务尚未就绪时，稍后继续检查。
+            try {
+                $body = $client.GetStringAsync($url + 'api/auth/session').GetAwaiter().GetResult()
+                $session = ConvertFrom-Json -InputObject $body
+                if ($session.local -eq $true -and $session.csrf) {
+                    $ready = $true
+                    break
+                }
+            } catch {
+                # 服务尚未就绪时，稍后继续检查。
+            }
+            Start-Sleep -Milliseconds 400
         }
-        Start-Sleep -Milliseconds 400
+    } finally {
+        $client.Dispose()
+        if ($launched) { $launched.Dispose() }
     }
     $running = Get-VenusProcess
     if (-not $ready -or -not $running) {

@@ -41,18 +41,21 @@ class PersonalController {
     private final TransactionTemplate transactions;
     /** 媒体索引：requireMedia 据此确认 id 对应媒体确实存在，避免为不存在的媒体写入状态。 */
     private final MediaIndex media;
+    private final FavoriteArchives favoriteArchives;
 
     /**
-     * 构造器注入三个依赖，由 Spring 调用；控制器无可变请求态，可并发处理多设备请求。
+     * 构造器由 Spring 调用；控制器无可变请求态，可并发处理多设备请求。
      * 由于状态表按 media_id 全局唯一，并发写入的正确性依赖事务与 event_seq 条件，而非本地锁。
      * @param jdbc JDBC 模板
      * @param transactions 事务模板
      * @param media 媒体索引，用于校验 id 存在性
+     * @param favoriteArchives 收藏压缩包的分类缓存
      */
-    PersonalController(JdbcTemplate jdbc, TransactionTemplate transactions, MediaIndex media) {
+    PersonalController(JdbcTemplate jdbc, TransactionTemplate transactions, MediaIndex media, FavoriteArchives favoriteArchives) {
         this.jdbc = jdbc;
         this.transactions = transactions;
         this.media = media;
+        this.favoriteArchives = favoriteArchives;
     }
 
     /**
@@ -243,15 +246,22 @@ class PersonalController {
      * @param page 页码从 0 起，必须大于等于 0
      * @param size 每页条数，范围 1 到 100，默认 24
      * @param includeReadable 仅对 favorites 生效：为 true 时放宽到所有可读格式，其余情况一律只保留音视频
+     * @param category 收藏专栏，支持 all、video、audio、comic、novel
      * @return 当前页历史条目与过滤后总数；条目含媒体信息与来源
      */
     @GetMapping("/{view:favorites|continue|history}")
     Shelf shelf(@PathVariable String view, @RequestParam(defaultValue = "0") int page,
                 @RequestParam(defaultValue = "24") int size,
-                @RequestParam(defaultValue = "false") boolean includeReadable) {
+                @RequestParam(defaultValue = "false") boolean includeReadable,
+                @RequestParam(defaultValue = "all") String category) {
         // 分页边界：page 不能为负、size 限定 1 到 100；view 的合法性已由路径正则与 switch 双重保证，无需在此再校验。
         if (page < 0 || size < 1 || size > 100) {
             throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "分页参数无效。");
+        }
+        boolean favorites = view.equals("favorites");
+        if (!List.of("all", "video", "audio", "comic", "novel").contains(category) ||
+                (!favorites && !category.equals("all"))) {
+            throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "收藏专栏无效。");
         }
         // 三个视图各自生成一段以 media 为主体的 SELECT，并统一把「最近活动时间」别名为 activity_at 供外层排序；
         // 差异在于数据来源与过滤条件：收藏看 media_favorite 表、继续观看看 media_progress 表、历史看 playback_history 表。
@@ -261,15 +271,21 @@ class PersonalController {
             case "favorites" -> """
                     SELECT m.id,m.id AS media_id,m.title,m.format,m.available,
                         COALESCE(p.position_ms,0) AS position_ms,p.duration_ms,COALESCE(p.watched,0) AS watched,
-                        f.created_at AS activity_at,p.source
+                        f.created_at AS activity_at,p.source,
+                        CASE WHEN %s THEN 'video'
+                             WHEN %s THEN 'audio'
+                             WHEN m.format='cbz' OR c.comic=1 THEN 'comic'
+                             WHEN m.format='txt' THEN 'novel'
+                             ELSE 'other' END AS favorite_category
                     FROM media_favorite f JOIN media m ON m.id=f.media_id
                          LEFT JOIN media_progress p ON p.media_id=m.id
-                    """;
+                    """.formatted(LibraryFiles.videoSql("m.format"), "m.format IN ('" +
+                    String.join("','", LibraryFiles.audioExtensions()) + "')") + FavoriteArchives.JOIN;
             // 继续观看：仅取 watched 为 0、position_ms 大于 0 且 media 可用（available 为 1）的记录，activity_at 取进度更新时间；
             // 这三个条件共同排除「未开始」「已看完」「已失效」的媒体，聚焦真正需要续播的条目。
             case "continue" -> """
                     SELECT m.id,m.id AS media_id,m.title,m.format,m.available,
-                        p.position_ms,p.duration_ms,p.watched,p.updated_at AS activity_at,p.source
+                        p.position_ms,p.duration_ms,p.watched,p.updated_at AS activity_at,p.source,NULL AS favorite_category
                     FROM media_progress p JOIN media m ON m.id=p.media_id
                     WHERE p.watched=0 AND p.position_ms>0 AND m.available=1
                     """;
@@ -277,30 +293,40 @@ class PersonalController {
             // 与另两视图不同，这里不按 media_id 去重，同一媒体多次播放会出现多行，完整反映每次观看。
             case "history" -> """
                     SELECT h.id,m.id AS media_id,m.title,m.format,m.available,
-                        h.position_ms,h.duration_ms,h.watched,h.updated_at AS activity_at,h.source
+                        h.position_ms,h.duration_ms,h.watched,h.updated_at AS activity_at,h.source,NULL AS favorite_category
                     FROM playback_history h JOIN media m ON m.id=h.media_id WHERE h.event_seq>=0
                     """;
             // 兜底：路径正则已把 view 限定为三种取值，正常不会走到这里，保留以防映射被改动。
             default -> throw new ResponseStatusException(HttpStatus.NOT_FOUND, "找不到该观看列表。");
         };
-        // includeReadable 仅在收藏视图生效：为 true 时直接用原始 SELECT，否则连同 continue、history 一起在外层套音视频白名单；
-        // 白名单列名用 format（无表别名），因为此时过滤施加在子查询的结果集上。
-        String rows = includeReadable && view.equals("favorites") ? selected
-                : "SELECT * FROM (" + selected + ") WHERE " + LibraryFiles.audiovisualSql("format");
+        // 保留旧客户端请求的筛选规则，专栏查询统一在分页前完成。
+        boolean readableFavorites = favorites && (includeReadable || !category.equals("all"));
+        String rows = "SELECT * FROM (" + selected + ")";
+        if (!readableFavorites) rows += " WHERE " + LibraryFiles.audiovisualSql("format");
+        boolean filteredCategory = !category.equals("all");
+        if (filteredCategory) rows += " WHERE favorite_category=?";
+        String filtered = rows;
         // 用只读事务包住 COUNT 与分页查询，避免两次读之间收藏或进度变动导致 total 与 items 对不上。
-        return transactions.execute(tx -> {
+        Shelf shelf = transactions.execute(tx -> {
             // total 统计的是格式过滤之后、分页之前的行数，供前端计算总页数；用 long 承接避免大库溢出。
-            long total = jdbc.queryForObject("SELECT COUNT(*) FROM (" + rows + ")", Long.class);
+            Object[] categoryArgs = filteredCategory ? new Object[] {category} : new Object[0];
+            long total = jdbc.queryForObject("SELECT COUNT(*) FROM (" + filtered + ")", Long.class, categoryArgs);
             // 统一按 activity_at 倒序、id 兜底稳定排序；LIMIT 与 OFFSET 下推到 SQL（区别于 CatalogController 的内存分页），
             // OFFSET 用 long 计算页码乘每页条数防止 int 溢出。
-            List<HistoryItem> items = jdbc.query("SELECT * FROM (" + rows + ") ORDER BY activity_at DESC, id LIMIT ? OFFSET ?",
+            long offset = (long) page * size;
+            Object[] pageArgs = filteredCategory ? new Object[] {category, size, offset} : new Object[] {size, offset};
+            List<HistoryItem> items = jdbc.query("SELECT * FROM (" + filtered + ") ORDER BY activity_at DESC, id LIMIT ? OFFSET ?",
                     (row, n) -> new HistoryItem(row.getString("id"), row.getString("media_id"), row.getString("title"),
                             row.getString("format"), row.getBoolean("available"), row.getLong("position_ms"),
                             number(row, "duration_ms"), row.getBoolean("watched"), row.getLong("activity_at"),
-                            row.getString("source"), LibraryFiles.kind(row.getString("format"))),
-                    size, (long) page * size);
-            return new Shelf(items, total, page, size);
+                            row.getString("source"), LibraryFiles.kind(row.getString("format")), row.getString("favorite_category")),
+                    pageArgs);
+            boolean pending = readableFavorites && (category.equals("all") || category.equals("comic"))
+                    && favoriteArchives.hasPending();
+            return new Shelf(items, total, page, size, pending);
         });
+        if (shelf.classificationPending()) favoriteArchives.schedule();
+        return shelf;
     }
 
     /**
@@ -363,7 +389,7 @@ class PersonalController {
     }
 
     /** 列表视图响应：items 当前页条目；total 过滤后总数；page 页码；size 每页条数。 */
-    record Shelf(List<HistoryItem> items, long total, int page, int size) {
+    record Shelf(List<HistoryItem> items, long total, int page, int size, boolean classificationPending) {
     }
 
     /**
@@ -372,6 +398,6 @@ class PersonalController {
      * activityAt 最近活动时间（毫秒时间戳，用于排序）；source 来源（web、android 或 manual）；kind 由格式推导的媒体类型。
      */
     record HistoryItem(String id, String mediaId, String title, String format, boolean available, long positionMs,
-                       Long durationMs, boolean watched, long activityAt, String source, String kind) {
+                       Long durationMs, boolean watched, long activityAt, String source, String kind, String favoriteCategory) {
     }
 }

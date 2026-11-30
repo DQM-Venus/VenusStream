@@ -43,8 +43,8 @@ public class LibraryFiles {
     /** 图片扩展名 → MIME 白名单；此类及压缩包/文本无需 FFprobe 探测。 */
     private static final Map<String, String> IMAGE_TYPES = Map.of("jpg", "image/jpeg", "jpeg", "image/jpeg",
             "png", "image/png", "webp", "image/webp", "gif", "image/gif");
-    /** 压缩包/漫画扩展名集合，按 application/zip 处理，可直接读取。 */
-    private static final Set<String> ARCHIVE_TYPES = Set.of("zip", "cbz");
+    /** 压缩包与漫画扩展名集合，可直接交给阅读器。 */
+    private static final Set<String> ARCHIVE_TYPES = Set.of("zip", "cbz", "epub");
     /** 纯文本扩展名集合，按 text/plain 处理，可直接读取。 */
     private static final Set<String> TEXT_TYPES = Set.of("txt", "md", "log");
 
@@ -124,6 +124,7 @@ public class LibraryFiles {
         String extension = extension(path);
         String av = AUDIO_TYPES.getOrDefault(extension, VIDEO_TYPES.get(extension));
         if (av != null) return av;
+        if (extension.equals("epub")) return "application/epub+zip";
         if (ARCHIVE_TYPES.contains(extension)) return "application/zip";
         if (TEXT_TYPES.contains(extension)) return "text/plain";
         return IMAGE_TYPES.get(extension);

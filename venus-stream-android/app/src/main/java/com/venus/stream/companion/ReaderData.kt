@@ -42,6 +42,7 @@ internal class ReaderData(private val api: DeviceApi) {
     private val proportions = LruCache<String, Float>(128)
     private val imageLocks = List(4) { Mutex() }
     private val imageSlots = Semaphore(2)
+    val regionTiles = RegionTileCache()
 
     suspend fun manifest(id: String): ReadManifest = withContext(Dispatchers.IO) {
         val result = api.json("/api/reader/$id")

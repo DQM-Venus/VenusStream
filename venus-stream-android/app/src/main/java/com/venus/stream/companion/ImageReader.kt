@@ -1,7 +1,9 @@
 package com.venus.stream.companion
 
 import android.content.Context
+import android.os.Build
 import android.view.KeyEvent
+import androidx.activity.compose.BackHandler
 import androidx.activity.compose.LocalActivity
 import androidx.compose.foundation.background
 import androidx.compose.foundation.gestures.animateScrollBy
@@ -30,10 +32,12 @@ import androidx.compose.ui.input.key.key
 import androidx.compose.ui.input.key.onPreviewKeyEvent
 import androidx.compose.ui.input.key.type
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.TextRange
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.TextFieldValue
+import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
 import androidx.core.content.edit
 import androidx.core.view.WindowCompat
@@ -42,8 +46,10 @@ import androidx.core.view.WindowInsetsControllerCompat
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.launch
 import kotlin.math.abs
+import kotlin.math.roundToInt
 
 private enum class PageMode(val label: String) { Single("单页"), Long("条漫 · 连续滚动"), Double("双页") }
+private const val PREFETCH_TILES_PER_GROUP = 12
 
 @Composable
 internal fun ImageReader(book: ReadManifest, pages: List<ReadEntry>, initial: String, data: ReaderData,
@@ -69,6 +75,9 @@ internal fun ImageReader(book: ReadManifest, pages: List<ReadEntry>, initial: St
     var shortcuts by remember { mutableStateOf(false) }
     var target by remember { mutableIntStateOf(-1) }
     var options by remember { mutableStateOf(false) }
+    var enhancementOpen by remember(keyName) { mutableStateOf(false) }
+    var comparing by remember(keyName) { mutableStateOf(false) }
+    var enhancement by remember(preferences, keyName) { mutableStateOf(preferences.comicEnhancement(keyName)) }
     var mode by remember(keyName) {
         val savedName = preferences.getString("$keyName:mode", "")
         mutableStateOf(PageMode.entries.firstOrNull { it.name == savedName } ?: PageMode.Single)
@@ -77,21 +86,20 @@ internal fun ImageReader(book: ReadManifest, pages: List<ReadEntry>, initial: St
     var volumePaging by remember { mutableStateOf(preferences.getBoolean("volume-paging", false)) }
     val long = mode == PageMode.Long
     val latestMark by rememberUpdatedState(mark)
+    val enhanced = comic && enhancement.enabled && !comparing
+    val contrast = if (enhanced) enhancement.contrast else 0
+    val contrastFilter = remember(contrast) { comicContrast(contrast) }
+    fun saveEnhancement() = preferences.saveComicEnhancement(keyName, enhancement)
+    fun closeEnhancement() {
+        comparing = false
+        enhancementOpen = false
+        saveEnhancement()
+    }
+    BackHandler(enhancementOpen, onBack = ::closeEnhancement)
 
     LaunchedEffect(current, pages) {
         pages.getOrNull(current)?.let { latestMark(it.id) }
     }
-    LaunchedEffect(current, pages, original, long) {
-        val neighbors = if (long) listOf(current + 1, current + 2, current - 1) else listOf(current + 1, current - 1)
-        for (neighbor in neighbors.mapNotNull(pages::getOrNull)) {
-            try {
-                data.picture(book, neighbor, original)
-            } catch (error: Exception) {
-                if (error is CancellationException) throw error
-            }
-        }
-    }
-
     DisposableEffect(host, fullscreen) {
         val window = host?.window
         val insets = window?.let { WindowCompat.getInsetsController(it, it.decorView) }
@@ -112,11 +120,26 @@ internal fun ImageReader(book: ReadManifest, pages: List<ReadEntry>, initial: St
     BoxWithConstraints(Modifier.fillMaxSize().background(Color(0xFF0C0F14))) {
         val wide = maxWidth >= 600.dp && maxWidth > maxHeight
         val spread = mode == PageMode.Double && wide
+        val sharpenUnavailable = when {
+            long || spread -> "仅单页可用"
+            Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU -> "需要 Android 13 或更高版本"
+            else -> null
+        }
+        val sharpen = if (enhanced && sharpenUnavailable == null) enhancement.sharpen else 0
+        val sharpened = comicSharpen(sharpen)
+        val viewport = IntSize(constraints.maxWidth, constraints.maxHeight)
+        val stripWidth = with(LocalDensity.current) { minOf(maxWidth, 760.dp).roundToPx() }
         key(long, spread, rtl) {
             val scope = rememberCoroutineScope()
             val count = if (spread) 1 + pages.size / 2 else pages.size
             fun firstPage(group: Int) = if (spread && group > 0) group * 2 - 1 else group
             fun pagerIndex(index: Int) = if (spread) (index + 1) / 2 else index
+            fun groupPages(group: Int): List<ReadEntry> {
+                if (group !in 0 until count) return emptyList()
+                val first = firstPage(group)
+                val size = if (spread && group > 0) 2 else 1
+                return pages.subList(first, minOf(first + size, pages.size))
+            }
 
             val pager = if (long) null else rememberPagerState(pagerIndex(current).coerceIn(0, count - 1)) { count }
             val list = if (long) rememberLazyListState(current.coerceIn(pages.indices)) else null
@@ -153,7 +176,12 @@ internal fun ImageReader(book: ReadManifest, pages: List<ReadEntry>, initial: St
             }
 
             val handleKey by rememberUpdatedState<(KeyEvent) -> Boolean> { event ->
-                if (options || shortcuts || jump) false
+                if (enhancementOpen) {
+                    if (event.keyCode == KeyEvent.KEYCODE_ESCAPE) {
+                        if (event.action == KeyEvent.ACTION_UP) closeEnhancement()
+                        true
+                    } else false
+                } else if (options || shortcuts || jump) false
                 else when (event.keyCode) {
                     KeyEvent.KEYCODE_DPAD_LEFT, KeyEvent.KEYCODE_DPAD_RIGHT -> {
                         val direction = if (event.keyCode == KeyEvent.KEYCODE_DPAD_RIGHT) 1 else -1
@@ -221,7 +249,7 @@ internal fun ImageReader(book: ReadManifest, pages: List<ReadEntry>, initial: St
                             derivedStateOf { list.layoutInfo.visibleItemsInfo.any { it.index == index } }
                         }
                         ReaderPicture(book, page, data, original, Modifier.widthIn(max = 760.dp).fillMaxWidth(),
-                            long = true, playing = onScreen, visibleY = {
+                            long = true, playing = onScreen, contrast = contrastFilter, visibleY = {
                                 val layout = list.layoutInfo
                                 layout.visibleItemsInfo.firstOrNull { it.index == index }?.let { item ->
                                     maxOf(0, layout.viewportStartOffset - item.offset) until
@@ -244,9 +272,7 @@ internal fun ImageReader(book: ReadManifest, pages: List<ReadEntry>, initial: St
                 }
                 HorizontalPager(state = pager, modifier = Modifier.fillMaxSize(), reverseLayout = rtl,
                     userScrollEnabled = !zoomed) { page ->
-                    val first = firstPage(page)
-                    val rowPages = if (spread && page > 0) pages.subList(first, minOf(first + 2, pages.size))
-                        else listOf(pages[first])
+                    val rowPages = groupPages(page)
                     val visiblePages = if (rtl) rowPages.asReversed() else rowPages
                     Row(Modifier.fillMaxSize(), horizontalArrangement = Arrangement.Center,
                         verticalAlignment = Alignment.CenterVertically) {
@@ -254,12 +280,50 @@ internal fun ImageReader(book: ReadManifest, pages: List<ReadEntry>, initial: St
                             val active = page == pager.settledPage
                             ReaderPicture(book, item, data, original, Modifier.weight(1f).fillMaxHeight(),
                                 playing = active && page == pager.currentPage,
+                                decodeVisible = page == pager.currentPage,
+                                contrast = contrastFilter,
+                                sharpened = if (page == pager.currentPage) sharpened else Modifier,
                                 zoomCommand = zoomCommand.takeIf { active && item.id == pages.getOrNull(current)?.id },
                                 onZoom = { if (page == pager.currentPage) zoomed = it },
                                 onTap = { edge ->
                                     if (edge == 0) visible = !visible
                                     else step(if (rtl) -edge else edge)
                                 })
+                        }
+                    }
+                }
+            }
+
+            val backward = list?.lastScrolledBackward == true
+            val anchor by remember(pager, list, backward) {
+                derivedStateOf {
+                    pager?.settledPage ?: list?.layoutInfo?.visibleItemsInfo?.let { items ->
+                        (if (backward) items.firstOrNull() else items.lastOrNull())?.index
+                    } ?: current
+                }
+            }
+            LaunchedEffect(book, pages, anchor, backward, original, viewport, stripWidth) {
+                if (viewport.width <= 0 || viewport.height <= 0) return@LaunchedEffect
+                val next = anchor + if (backward) -1 else 1
+                val previous = anchor + if (backward) 1 else -1
+                for (group in listOf(next, previous)) {
+                    val neighbors = groupPages(group)
+                    for (neighbor in neighbors) {
+                        try {
+                            data.regionTiles.awaitIdle()
+                            val image = data.picture(book, neighbor, original)
+                            if (!original || group != next || image !is RegionImage) continue
+                            val width = if (long) minOf(stripWidth, (MAX_LONG_PAGE_HEIGHT * image.ratio).roundToInt())
+                                else viewport.width / neighbors.size
+                            if (width <= 0) continue
+                            val height = if (long) (width / image.ratio).roundToInt().coerceIn(1, MAX_LONG_PAGE_HEIGHT)
+                                else viewport.height
+                            val visibleHeight = minOf(height, viewport.height)
+                            val range = if (backward) height - visibleHeight until height else 0 until visibleHeight
+                            data.regionTiles.preload(image, IntSize(width, height), range,
+                                PREFETCH_TILES_PER_GROUP / neighbors.size)
+                        } catch (error: Exception) {
+                            if (error is CancellationException) throw error
                         }
                     }
                 }
@@ -300,6 +364,14 @@ internal fun ImageReader(book: ReadManifest, pages: List<ReadEntry>, initial: St
                                 }
                             }
                             HorizontalDivider()
+                            if (comic) {
+                                DropdownMenuItem(text = { Text("画面增强") }, trailingIcon = {
+                                    if (enhancement.enabled) Icon(Icons.Default.Check, null, tint = Amber)
+                                }, onClick = {
+                                    options = false
+                                    enhancementOpen = true
+                                })
+                            }
                             DropdownMenuItem(text = { Text("音量键翻页") }, trailingIcon = {
                                 if (volumePaging) Icon(Icons.Default.Check, null, tint = Amber)
                             }, onClick = {
@@ -320,13 +392,26 @@ internal fun ImageReader(book: ReadManifest, pages: List<ReadEntry>, initial: St
                     }
                 }
             }
-            Surface(Modifier.align(Alignment.BottomCenter).padding(bottom = 12.dp), color = Night.copy(alpha = .94f),
-                shape = MaterialTheme.shapes.large, contentColor = Color.White) {
-                TextButton(onClick = { jump = true }) {
-                    Text((current + 1).toString() + " / " + pages.size, color = Color.White,
-                        style = MaterialTheme.typography.labelLarge)
+            if (!enhancementOpen) {
+                Surface(Modifier.align(Alignment.BottomCenter).padding(bottom = 12.dp), color = Night.copy(alpha = .94f),
+                    shape = MaterialTheme.shapes.large, contentColor = Color.White) {
+                    TextButton(onClick = { jump = true }) {
+                        Text((current + 1).toString() + " / " + pages.size, color = Color.White,
+                            style = MaterialTheme.typography.labelLarge)
+                    }
                 }
             }
+        }
+        if (enhancementOpen) {
+            val horizontal = maxHeight < 420.dp && maxWidth >= 420.dp
+            ComicEnhancementPanel(enhancement, comparing, sharpenUnavailable, horizontal, onChange = { updated ->
+                val toggled = updated.enabled != enhancement.enabled
+                enhancement = updated
+                comparing = false
+                if (toggled) saveEnhancement()
+            }, onSave = ::saveEnhancement, onCompare = { comparing = it }, onClose = ::closeEnhancement,
+                modifier = Modifier.align(Alignment.BottomCenter).padding(horizontal = 8.dp, vertical = 8.dp)
+                    .widthIn(max = if (horizontal) 548.dp else 420.dp).fillMaxWidth())
         }
     }
     if (jump) {

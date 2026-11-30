@@ -13,3 +13,9 @@ CREATE TABLE IF NOT EXISTS media (
 
 CREATE INDEX IF NOT EXISTS idx_media_available_title
     ON media (available, title COLLATE NOCASE, id);
+
+CREATE TABLE IF NOT EXISTS favorite_archive_type (
+    media_id TEXT PRIMARY KEY REFERENCES media(id) ON DELETE CASCADE,
+    revision TEXT NOT NULL,
+    comic INTEGER NOT NULL
+);

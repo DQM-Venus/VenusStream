@@ -113,6 +113,8 @@ private fun AudioControls(
             AudioTool(ControlIcons.Picture, "字幕画中画", captionAvailable, false, pip)
             AudioTool(ControlIcons.Lyrics, if (desktopLyrics) "关闭桌面歌词" else "桌面歌词",
                 captionAvailable || desktopLyrics, desktopLyrics, toggleDesktopLyrics)
+            AudioTool(ControlIcons.Equalizer, "听感 · ${now.listeningMode.label}", now.player != null,
+                now.listeningMode != AudioListeningMode.ORIGINAL, settings)
             val speed = "${now.rate.toString().removeSuffix(".0")}×"
             TooltipBox(TooltipDefaults.rememberPlainTooltipPositionProvider(),
                 tooltip = { PlainTooltip { Text("播放倍速") } }, state = rememberTooltipState()) {
@@ -208,7 +210,7 @@ private fun AudioTranscript(
                 Surface(Modifier.fillMaxWidth().align(Alignment.BottomCenter).padding(8.dp),
                     shape = RoundedCornerShape(12.dp), color = SurfaceRaised) {
                     Row(Modifier.padding(start = 12.dp), verticalAlignment = Alignment.CenterVertically) {
-                        Text(rows.getOrNull(current)?.text ?: "等待下一句", Modifier.weight(1f).clickable(onClick = pip),
+                        Text(rows.getOrNull(current)?.text.orEmpty(), Modifier.weight(1f).clickable(onClick = pip),
                             maxLines = 3, overflow = TextOverflow.Ellipsis)
                         IconControl(Icons.Default.Close, "关闭应用内字幕小窗", { now.subtitlePanel = false })
                     }

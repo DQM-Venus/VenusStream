@@ -2,6 +2,7 @@ package com.venus.stream.companion
 
 import android.content.Context
 import android.net.Uri
+import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
 import android.os.SystemClock
@@ -32,6 +33,7 @@ import androidx.media3.exoplayer.analytics.AnalyticsListener
 import androidx.media3.exoplayer.mediacodec.MediaCodecSelector
 import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
 import androidx.media3.session.MediaController
+import androidx.media3.session.SessionResult
 import androidx.media3.session.SessionToken
 import android.content.ComponentName
 import kotlinx.coroutines.CancellationException
@@ -222,6 +224,11 @@ internal class NowPlaying(
         private set
     var audioSpecs by mutableStateOf(entry.format.uppercase())
         private set
+    var listeningMode by mutableStateOf(AudioListeningMode.ORIGINAL)
+        private set
+    var listeningModeError by mutableStateOf("")
+        private set
+    private var listeningRequest = 0
     private val captionPreferences = app.getSharedPreferences("venus-caption-sync", Context.MODE_PRIVATE)
     var audioTracks by mutableStateOf<List<AudioTrack>>(emptyList())
         private set
@@ -249,7 +256,12 @@ internal class NowPlaying(
     private var closed = false
     private val mediaPath = "/api/media/${entry.id}"
     private val controllerFuture = if (audio) MediaController.Builder(app,
-        SessionToken(app, ComponentName(app, AudioService::class.java))).buildAsync() else null
+        SessionToken(app, ComponentName(app, AudioService::class.java)))
+        .setListener(object : MediaController.Listener {
+            override fun onExtrasChanged(controller: MediaController, extras: Bundle) {
+                if (!closed) syncListeningMode(extras)
+            }
+        }).buildAsync() else null
     private var video: ExoPlayer? = null
     private var videoDecoders: Map<String, VideoDecoder> = emptyMap()
     private var synchronousVideoCodec = false
@@ -260,7 +272,9 @@ internal class NowPlaying(
         controllerFuture?.addListener({
             if (closed) return@addListener
             try {
-                attachPlayer(controllerFuture.get())
+                val controller = controllerFuture.get()
+                syncListeningMode(controller.sessionExtras)
+                attachPlayer(controller)
                 if (player?.currentMediaItem?.mediaId == "native:${entry.id}") {
                     desired = player?.playWhenReady == true
                     sync()
@@ -599,7 +613,7 @@ internal class NowPlaying(
         captionLoading -> "正在读取字幕"
         captionError.isNotEmpty() -> "无法读取字幕"
         duration > 0 && position >= duration -> "音频已播完"
-        else -> "等待下一句"
+        else -> ""
     }
 
     private fun loadCaption() {
@@ -670,6 +684,25 @@ internal class NowPlaying(
     fun setSpeed(speed: Float, remember: Boolean = true) {
         if (remember) rate = speed
         player?.setPlaybackSpeed(speed)
+    }
+
+    private fun syncListeningMode(extras: Bundle) {
+        listeningMode = AudioListeningMode.fromId(extras.getString(AudioService.LISTENING_MODE_KEY))
+            ?: AudioListeningMode.ORIGINAL
+    }
+
+    fun selectListeningMode(mode: AudioListeningMode) {
+        val controller = player as? MediaController ?: return
+        val request = ++listeningRequest
+        listeningModeError = ""
+        val arguments = Bundle().apply { putString(AudioService.LISTENING_MODE_KEY, mode.id) }
+        val result = controller.sendCustomCommand(AudioService.SET_LISTENING_MODE, arguments)
+        result.addListener({
+            if (!closed && request == listeningRequest &&
+                runCatching { result.get().resultCode }.getOrNull() != SessionResult.RESULT_SUCCESS) {
+                listeningModeError = "暂时无法切换听感。"
+            }
+        }, ContextCompat.getMainExecutor(app))
     }
 
     fun retry() = resume(resetAttempts = true)

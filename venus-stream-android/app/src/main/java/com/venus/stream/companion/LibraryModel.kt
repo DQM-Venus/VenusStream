@@ -13,6 +13,7 @@ import androidx.lifecycle.viewModelScope
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.sync.Mutex
@@ -23,7 +24,7 @@ import javax.net.ssl.SSLException
 
 internal data class LibraryEntry(
     val id: String, val title: String, val kind: String, val format: String, val favorite: Boolean,
-    val position: Long, val duration: Long, val available: Boolean
+    val position: Long, val duration: Long, val available: Boolean, val favoriteCategory: String = ""
 ) {
     val readable get() = kind in setOf("image", "archive", "text")
     companion object {
@@ -34,12 +35,17 @@ internal data class LibraryEntry(
                 row.text("title"), row.text("kind").ifBlank { "video" }, row.text("format"),
                 row.optBoolean("favorite"), if (row.optBoolean("watched")) 0L else position,
                 row.optLong("durationMs").takeIf { it > 0 } ?: (seconds * 1000).toLong(),
-                row.optBoolean("available", true))
+                row.optBoolean("available", true), row.text("favoriteCategory"))
         }
     }
 }
 
 internal enum class Section(val label: String) { Home("首页"), Folders("文件夹"), Favorites("收藏"), Settings("设置"), History("历史") }
+internal enum class FavoriteCategory(val key: String, val label: String, val empty: String) {
+    All("all", "全部", "还没有收藏"), Video("video", "影视", "还没有收藏影视"),
+    Audio("audio", "音频", "还没有收藏音频"), Comic("comic", "漫画", "还没有收藏漫画"),
+    Novel("novel", "小说", "还没有收藏小说")
+}
 internal data class Folder(val id: String, val name: String)
 internal data class BrowseSort(val label: String, val field: String, val order: String)
 internal val browseSorts = listOf(
@@ -52,6 +58,12 @@ internal class LibraryModel(app: Application) : AndroidViewModel(app) {
     var api by mutableStateOf(BindingStore.read(app)?.let(::DeviceApi))
         private set
     var section by mutableStateOf(Section.Home)
+        private set
+    var favoriteCategory by mutableStateOf(FavoriteCategory.All)
+        private set
+    var classifyingFavorites by mutableStateOf(false)
+        private set
+    var changingFavorites by mutableStateOf(emptySet<String>())
         private set
     var entries by mutableStateOf<List<LibraryEntry>>(emptyList())
         private set
@@ -168,11 +180,21 @@ internal class LibraryModel(app: Application) : AndroidViewModel(app) {
     }
 
     fun navigate(target: Section) {
+        if (target == Section.Favorites && section == Section.Favorites) return
+        if (target == Section.Favorites) favoriteCategory = FavoriteCategory.All
         section = target
         if (target == Section.Home || target == Section.Folders) folder = Folder("root", "文件夹")
         selected = null
         search = ""
         notice = ""
+        load()
+    }
+
+    fun filterFavorites(category: FavoriteCategory) {
+        if (section != Section.Favorites || category == favoriteCategory) return
+        favoriteCategory = category
+        selected = null
+        selectionJob?.cancel()
         load()
     }
 
@@ -202,18 +224,20 @@ internal class LibraryModel(app: Application) : AndroidViewModel(app) {
         if (!loading && hasMore) load(page + 1)
     }
 
-    private fun load(wanted: Int = 0) {
+    private fun load(wanted: Int = 0, keepFavoritesThrough: Int? = null) {
         val active = api ?: return
         loadingJob?.cancel()
         loading = section != Section.Settings
+        classifyingFavorites = false
         error = ""
-        if (wanted == 0) {
+        if (wanted == 0 && keepFavoritesThrough == null) {
             page = 0
             entries = emptyList()
             hasMore = false
         }
         if (section == Section.Settings) return
         val mode = section
+        val favoriteTab = favoriteCategory
         val query = search
         val path = when {
             mode == Section.Favorites -> "/api/me/favorites"
@@ -221,25 +245,52 @@ internal class LibraryModel(app: Application) : AndroidViewModel(app) {
             query.isNotEmpty() -> active.url("/api/catalog").newBuilder().addQueryParameter("q", query).build().toString()
             else -> "/api/folders/${folder.id}"
         }
-        val parameters = active.url(path).newBuilder().addQueryParameter("page", wanted.toString())
-            .addQueryParameter("size", "36")
+        val parameters = active.url(path).newBuilder().addQueryParameter("size", "36")
         if (mode != Section.History) parameters.addQueryParameter("includeReadable", "true")
+        if (mode == Section.Favorites) parameters.addQueryParameter("category", favoriteTab.key)
         if (mode in setOf(Section.Home, Section.Folders)) {
             parameters.addQueryParameter("sort", sort.field).addQueryParameter("order", sort.order)
         }
-        val target = parameters.build().toString()
+        val target = parameters.build()
         loadingJob = viewModelScope.launch {
             try {
-                val result = withContext(Dispatchers.IO) { active.json(target) }
+                suspend fun fetch(number: Int) = withContext(Dispatchers.IO) {
+                    active.json(target.newBuilder().addQueryParameter("page", number.toString()).build().toString())
+                }
+                if (mode == Section.Favorites) {
+                    do {
+                        val first = fetch(wanted)
+                        if (!first.has("classificationPending") && favoriteTab != FavoriteCategory.All) {
+                            error = "请先更新电脑端，再使用收藏专栏。"
+                            return@launch
+                        }
+                        val rows = first.optJSONArray("items").objects().map { LibraryEntry.read(it).copy(favorite = true) }
+                            .toMutableList()
+                        var lastPage = wanted
+                        val total = first.optInt("total")
+                        val pending = first.optBoolean("classificationPending")
+                        while (!pending && lastPage < (keepFavoritesThrough ?: wanted) && (lastPage + 1) * 36 < total) {
+                            val more = fetch(++lastPage)
+                            rows += more.optJSONArray("items").objects().map { LibraryEntry.read(it).copy(favorite = true) }
+                        }
+                        entries = (if (wanted == 0) rows else entries + rows).distinctBy { it.id }
+                        page = lastPage
+                        classifyingFavorites = pending && favoriteTab == FavoriteCategory.Comic
+                        hasMore = !classifyingFavorites && (lastPage + 1) * 36 < total
+                        loading = false
+                        if (wanted != 0 || !pending) break
+                        delay(750)
+                    } while (true)
+                    return@launch
+                }
+                val result = fetch(wanted)
                 if (mode == Section.Home && wanted == 0) {
                     continuing = withContext(Dispatchers.IO) {
                         active.json("/api/me/continue?size=16").optJSONArray("items").objects().map(LibraryEntry::read)
                     }
                     refreshReading()
                 }
-                val rows = result.optJSONArray("items").objects().map(LibraryEntry::read).map {
-                    if (mode == Section.Favorites) it.copy(favorite = true) else it
-                }
+                val rows = result.optJSONArray("items").objects().map(LibraryEntry::read)
                 entries = if (wanted == 0) rows else entries + rows
                 if (query.isEmpty() && mode in setOf(Section.Home, Section.Folders)) {
                     trail = result.optJSONArray("breadcrumbs").objects().map {
@@ -250,6 +301,7 @@ internal class LibraryModel(app: Application) : AndroidViewModel(app) {
                 hasMore = (wanted + 1) * 36 < result.optInt("total")
             } catch (exception: Exception) {
                 if (exception is CancellationException) throw exception
+                if (mode == Section.Favorites) classifyingFavorites = false
                 handle(exception)
             } finally {
                 if (kotlin.coroutines.coroutineContext[kotlinx.coroutines.Job]?.isActive == true) loading = false
@@ -286,20 +338,28 @@ internal class LibraryModel(app: Application) : AndroidViewModel(app) {
 
     fun favorite(entry: LibraryEntry) {
         val active = api ?: return
+        if (entry.id in changingFavorites) return
+        changingFavorites += entry.id
         viewModelScope.launch {
             try {
                 withContext(Dispatchers.IO) {
                     active.request("/api/me/favorites/${entry.id}", if (entry.favorite) "DELETE" else "PUT", null)
                 }
+                if (api !== active) return@launch
                 val replacement = entry.copy(favorite = !entry.favorite)
                 if (reader?.id == entry.id) reader = replacement
                 selected = selected?.let { if (it.id == entry.id) replacement else it }
                 entries = entries.map { if (it.id == entry.id) it.copy(favorite = replacement.favorite) else it }
-                if (section == Section.Favorites && !replacement.favorite) entries = entries.filter { it.id != entry.id }
+                if (section == Section.Favorites && !replacement.favorite) {
+                    entries = entries.filter { it.id != entry.id }
+                    load(keepFavoritesThrough = page)
+                }
                 continuing = continuing.map { if (it.id == entry.id) it.copy(favorite = replacement.favorite) else it }
             } catch (exception: Exception) {
                 if (exception is CancellationException) throw exception
                 handle(exception)
+            } finally {
+                changingFavorites -= entry.id
             }
         }
     }
