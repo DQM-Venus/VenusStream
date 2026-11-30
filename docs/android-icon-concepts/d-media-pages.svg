@@ -1,0 +1,18 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 108 108" role="img">
+  <title>VenusStream · 青瓷折页</title>
+  <defs>
+    <radialGradient id="d-bg" cx="25%" cy="12%" r="110%">
+      <stop stop-color="#285047"/>
+      <stop offset="1" stop-color="#102C29"/>
+    </radialGradient>
+    <linearGradient id="d-face" x2="0" y2="1">
+      <stop stop-color="#DEFAE9"/>
+      <stop offset="1" stop-color="#93CDB5"/>
+    </linearGradient>
+  </defs>
+  <path fill="url(#d-bg)" d="M0 0H108V108H0z"/>
+  <rect x="36" y="27.5" width="46" height="43.5" rx="8.5" fill="#5A9B87"/>
+  <rect x="26" y="38" width="48" height="43" rx="8.5" fill="url(#d-face)"/>
+  <path fill="#235048" d="M44.5 51.8c0-1.7 1.8-2.7 3.2-1.8l13.8 8.2a2.15 2.15 0 0 1 0 3.7l-13.8 8.2c-1.4.8-3.2-.2-3.2-1.9Z"/>
+  <path d="M46 28h25" stroke="#AEDECC" stroke-opacity=".6" stroke-width="1.1" stroke-linecap="round"/>
+</svg>

@@ -1,0 +1,18 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 108 108" role="img">
+  <title>VenusStream · 金星弦月</title>
+  <defs>
+    <radialGradient id="e-bg" cx="29%" cy="13%" r="100%">
+      <stop stop-color="#FCF5E7"/>
+      <stop offset="1" stop-color="#E6CCAC"/>
+    </radialGradient>
+    <linearGradient id="e-mark" x2="0" y2="1">
+      <stop stop-color="#30344A"/>
+      <stop offset="1" stop-color="#171D2E"/>
+    </linearGradient>
+  </defs>
+  <path fill="url(#e-bg)" d="M0 0H108V108H0z"/>
+  <path d="M63.8 28.4c-9.5 4-15 13-14.2 22.7 1.2 13.7 14.5 23.2 27.7 20.4-5.4 7.5-14.3 12.1-24 11.3C37.5 81.5 26.3 68 27.7 52.5 29.2 34.9 47 23.5 63.8 28.4Z"
+        fill="url(#e-mark)"/>
+  <path d="M71.5 32.5Q73.1 42.4 83 44q-9.9 1.6-11.5 11.5Q69.9 45.6 60 44q9.9-1.6 11.5-11.5Z" fill="#86533F"/>
+  <circle cx="83" cy="59" r="2.2" fill="#B57958"/>
+</svg>

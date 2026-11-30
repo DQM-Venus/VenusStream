@@ -1,0 +1,21 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 108 108" role="img">
+  <title>VenusStream · 流光 V</title>
+  <defs>
+    <linearGradient id="c-bg" x2="1" y2="1">
+      <stop stop-color="#27254C"/>
+      <stop offset="1" stop-color="#14142D"/>
+    </linearGradient>
+    <linearGradient id="c-left" x2="1" y2="1">
+      <stop stop-color="#A991F9"/>
+      <stop offset="1" stop-color="#7957DE"/>
+    </linearGradient>
+    <linearGradient id="c-right" x2="0" y2="1">
+      <stop stop-color="#E3DAFF"/>
+      <stop offset="1" stop-color="#AC92F9"/>
+    </linearGradient>
+  </defs>
+  <path fill="url(#c-bg)" d="M0 0H108V108H0z"/>
+  <path d="M24 31h17.2L59 67.8l-6.8 10.8a3 3 0 0 1-5.2-.2L23 33a1.35 1.35 0 0 1 1-2Z" fill="url(#c-left)"/>
+  <path d="M68.9 31H84a1.35 1.35 0 0 1 1.2 2L62.6 74.2a8 8 0 0 1-7 4.2h-5.4l16.3-45.7a2.5 2.5 0 0 1 2.4-1.7Z" fill="url(#c-right)"/>
+  <path d="M68.9 31H84l-9.5 8.6H64l2.5-6.9a2.5 2.5 0 0 1 2.4-1.7Z" fill="#F5EFFF"/>
+</svg>

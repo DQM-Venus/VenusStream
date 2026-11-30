@@ -1,0 +1,5 @@
+本应用的自适应导航结构改编自 Google Adaptive JetStream。
+Copyright 2025 Google LLC
+原项目使用 Apache 2.0 许可证，许可证随应用的 Apache-2.0.txt 提供。
+原项目代码可见 https://github.com/android/adaptive-apps-samples/tree/fd63bdc/AdaptiveJetStream
+VenusStream 修改了导航目的地、媒体库界面及服务端数据接入。
