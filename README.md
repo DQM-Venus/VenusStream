@@ -9,6 +9,8 @@ VenusStream 是运行在 Windows 上的私人媒体库。安卓手机和平板�
 在 Windows 上双击 [启动 VenusStream.cmd](启动VenusStream.cmd)，即可用已保存的配置启动服务并打开本机网页。同一局域网的设备可以通过电脑的局域网 IPv4 地址访问。服务已运行时，脚本直接打开网页。
 双击 [结束 VenusStream.cmd](结束VenusStream.cmd) 可关闭本机服务。
 
+双击 [切换 VenusStream 资源库.cmd](切换VenusStream资源库.cmd) 可重新选择资源库根目录。选好目录后按回车，默认清空收藏、播放历史、播放进度和阅读进度。输入 K 保留同一文件可重新关联的记录，输入 C 取消。服务会备份原媒体库记录，重启并扫描新目录。账户和已配对设备可以继续使用，新目录的可写范围需重新选择。
+
 运行需要 Java 21。安装 FFprobe 用于提取影片参数，安装 FFmpeg 用于生成缩略图。两者可放入 PATH，也可分别通过 `venus.ffprobe` 和 `venus.ffmpeg` 指定 Windows 可执行文件。
 
 ```powershell
@@ -82,9 +84,11 @@ java -jar .\venus-stream-server-0.2.0.jar `
 
 ## 构建与升级
 
-在 `venus-stream-web` 执行 `npm.cmd ci` 和 `npm.cmd run build`。然后在 `venus-stream-server` 执行 `.\mvnw.cmd verify -Prelease`。发布包位于 `venus-stream-server/target/venus-stream-server-0.2.0.jar`。开发时 Vite 默认将 `/api` 代理到本机 8090。
+1. 在 `venus-stream-android` 执行 `gradle --console=plain :app:assembleDebug`，需要 Android SDK 35 和 Gradle 8.11.1。
+2. 在 `venus-stream-web` 执行 `npm.cmd ci` 和 `npm.cmd run build`。
+3. 在 `venus-stream-server` 执行 `.\mvnw.cmd verify -Prelease`。发布包位于 `venus-stream-server/target/venus-stream-server-0.2.0.jar`，包括网页和安卓安装包。
 
-打包安卓 App 需要 Android SDK 35 和 Gradle 8.11.1。在 `venus-stream-android` 执行 `gradle --console=plain :app:assembleDebug`。先构建 APK 再构建服务端发布包，网页中的安装链接便会下载该 APK。
+开发时 Vite 默认将 `/api` 代理到本机 8090。
 
 在 Windows 上重新打包前，请先双击 [结束 VenusStream.cmd](结束VenusStream.cmd) 释放发布包。若启动器提示有待安装的新版，先运行结束脚本，再双击启动文件。启动器会替换发布包并打开网页。
 
@@ -96,4 +100,6 @@ java -jar .\venus-stream-server-0.2.0.jar `
 
 恢复时先双击 [结束 VenusStream.cmd](结束VenusStream.cmd)，再双击 [恢复 VenusStream.cmd](恢复VenusStream.cmd) 选择快照，输入 `RESTORE` 确认。脚本会先校验快照，再为当前数据库创建一份恢复前备份。恢复成功后可重新运行启动脚本。
 
-[首版技术方案](docs/技术方案.md)
+要恢复切换前的资源库，先切回原根目录，再选择对应的切换前备份。切换过程中断时，再次运行启动脚本可以继续切换。
+
+[技术方案](docs/技术方案.md)

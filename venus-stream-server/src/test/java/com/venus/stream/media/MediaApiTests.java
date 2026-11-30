@@ -39,28 +39,60 @@ import static org.assertj.core.api.Assertions.assertThat;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.Mockito.when;
 
+/**
+ * 媒体库 HTTP API 的端到端集成测试：以真实 Servlet 容器、真实 HTTP 客户端与真实 SQLite 验收
+ * 流媒体 Range、目录/扫描、收藏与播放会话、音频队列、阅读器等一整条链路。
+ *
+ * <p>【验收层级】@SpringBootTest(RANDOM_PORT) 启动完整 Spring 应用，监听随机真实端口；用 JDK
+ * HttpClient 发真实 HTTP 请求（含 Cookie 与 CSRF），后端连 @TempDir 下的真实 SQLite 文件库，
+ * 因此是「真实 HTTP + 真实 SQLite」的集成测试，而非 mock MVC 或纯单元测试。
+ *
+ * <p>【测试替身与环境】@MockitoBean MediaProbe 替掉 ffprobe 外部进程：探测要么启动真实外部命令、
+ * 要么需要真实媒体文件，集成测试里改为按用例返回可控元数据或抛 IOException，才能稳定验收扫描与
+ * 发布逻辑；@DynamicPropertySource 把媒体根、数据目录、样片路径指向 @TempDir，隔离真实磁盘；
+ * @LocalServerPort 注入随机端口，@TempDir 提供一次性目录。会话通过 /api/auth/setup + login 建立，
+ * 由共享的 HTTP 客户端 CookieManager 维持登录态并保存 CSRF 令牌。
+ *
+ * <p>【为什么这样测】Range 偏移、目录权限、扫描作业状态、匿名票据、版本化进度等都横跨 Web 层、
+ * 鉴权、文件系统与数据库，只有用真实端口与真实库串起来才能验准状态码、响应头与隔离语义；
+ * 而 ffprobe 这类不可控外部依赖用 @MockitoBean 固定，兼顾真实性与可重复性。
+ */
 @SpringBootTest(webEnvironment = SpringBootTest.WebEnvironment.RANDOM_PORT)
 class MediaApiTests {
 
+    // 样片流地址，多个 Range/下载用例共用；对应单文件示例模式下的 /api/media/sample/stream。
     private static final String SAMPLE_URL = "/api/media/sample/stream";
+    // 扫描作业端点：POST 触发、GET 轮询状态，triggerScan/finishScan 都基于它。
     private static final String SCAN_URL = "/api/library/scan";
+    // 6 字节 ASCII 样片内容：长度短且固定，便于精确断言 Content-Length/Range 与正文。
     private static final byte[] SAMPLE = "ABCDEF".getBytes(StandardCharsets.US_ASCII);
+    // 带 CookieManager 的共享客户端：跨请求维持登录会话；连接超时 5 秒避免个别用例挂死。
     private static final HttpClient HTTP = HttpClient.newBuilder().connectTimeout(Duration.ofSeconds(5))
             .cookieHandler(new CookieManager(null, CookiePolicy.ACCEPT_ALL)).build();
+    // 当前会话的 CSRF 令牌，prepareSample 登录后刷新，所有写请求经 X-CSRF-TOKEN 携带。
     private String csrf;
 
+    // 静态临时目录：媒体根、数据目录都在其下，@DynamicPropertySource 与 root()/sample() 共用。
     @TempDir
     static Path temporary;
 
+    // 注入 RANDOM_PORT 的真实端口，所有请求都打到 127.0.0.1:port 上的真实容器。
     @LocalServerPort
     int port;
 
+    // 注入应用自身的 Jackson ObjectMapper，用于 readTree 解析响应与构造请求体。
     @Autowired
     ObjectMapper json;
 
+    // 用 Mockito 替身替换真实 MediaProbe：避免启动 ffprobe 外部进程/依赖真实媒体，
+    // 使扫描与探测结果可控（when(probe.read(...)) 按用例返回元数据或抛 IOException）。
     @MockitoBean
     MediaProbe probe;
 
+    /**
+     * 在容器启动前把媒体根、数据目录、样片路径动态指向 @TempDir，实现磁盘隔离。
+     * @param registry Spring 动态属性注册器
+     */
     @DynamicPropertySource
     static void properties(DynamicPropertyRegistry registry) {
         registry.add("venus.media-root", () -> temporary.resolve("媒体").toString());
@@ -68,6 +100,13 @@ class MediaApiTests {
         registry.add("venus.sample-path", () -> "样片.mp4");
     }
 
+    /**
+     * 每个用例前置：创建媒体根并写入 6 字节样片，再确保处于已登录会话。
+     * 读取 /api/auth/session 取 CSRF；若尚未 configured 则先 /api/auth/setup 建账户（验收 201），
+     * 随后以表单登录（携带 CSRF，验收 204）并刷新 csrf。断言意图：后续所有请求都带有效登录态与
+     * CSRF 令牌，使写端点不会被 401/403 干扰。
+     * @throws Exception HTTP 或文件写入异常
+     */
     @BeforeEach
     void prepareSample() throws Exception {
         Files.createDirectories(root());
@@ -91,6 +130,14 @@ class MediaApiTests {
         }
     }
 
+    /**
+     * 发送带 JSON 体与 CSRF 头的写请求（POST/PUT/DELETE 等），返回字节响应供状态码/JSON 断言。
+     * @param method HTTP 方法
+     * @param path 绝对路径
+     * @param body JSON 请求体
+     * @return 原始字节响应
+     * @throws Exception HTTP 发送异常
+     */
     private HttpResponse<byte[]> write(String method, String path, String body) throws Exception {
         return HTTP.send(HttpRequest.newBuilder(URI.create("http://127.0.0.1:" + port + path))
                 .timeout(Duration.ofSeconds(10)).header("Content-Type", "application/json")
@@ -98,6 +145,13 @@ class MediaApiTests {
                 HttpResponse.BodyHandlers.ofByteArray());
     }
 
+    /**
+     * 验收 HEAD 与完整 GET 都基于原始样片文件，且文件消失后读数变为 404。
+     * 前置：@BeforeEach 已写入 6 字节样片并登录。断言意图：HEAD 200 且带 Content-Length=6、
+     * Content-Type=video/mp4、Accept-Ranges=bytes 且响应体为空；GET 200 返回完整 SAMPLE；
+     * 删除样片后再 GET 返回 404，证明响应直接映射磁盘文件、未缓存陈旧内容。
+     * @throws Exception HTTP 或文件异常
+     */
     @Test
     void wholeResponseAndHeadUseTheOriginalFile() throws Exception {
         var head = request("HEAD", SAMPLE_URL, "bytes=1-2");
@@ -116,6 +170,14 @@ class MediaApiTests {
         assertThat(request("GET", SAMPLE_URL, null).statusCode()).isEqualTo(404);
     }
 
+    /**
+     * 验收单段/多段 Range 的精确偏移，以及非法区间统一返回 416。
+     * 前置：6 字节样片已就绪。断言意图：bytes=1-2、3-、-2、5-100（越界上界被夹到文件尾）分别得到
+     * 206 与正确的 Content-Range/正文；多段 0-0,4-5 返回 206 与 multipart/byteranges 且各段边界正确；
+     * 6-（起点越界）、4-2（倒置）、invalid、-0 四类非法 Range 均返回 416，Content-Range 带
+     * 未满足标记与总长 6、响应体为空——这组 416 边界专门锁定「不满足则整段拒绝」而非回退全量。
+     * @throws Exception HTTP 异常
+     */
     @Test
     void rangesHaveExactOffsetsAndRejectInvalidPositions() throws Exception {
         expectRange("bytes=1-2", "bytes 1-2/6", "BC");
@@ -137,6 +199,13 @@ class MediaApiTests {
         }
     }
 
+    /**
+     * 验收超过 4 GiB 的偏移仍能正确读取，锁定服务端用 long 而非 int 处理 Range 偏移。
+     * 前置：删除样片后以 SPARSE 稀疏文件在 (2^32 + 51) 处写入 3 字节，避免为测试分配 4 GiB 实体数据。
+     * 断言意图：GET bytes=offset- 返回 206，Content-Range 的起止与总长都按 long 计算，且正文恰为写入的
+     * 3 字节；若偏移被截断为 int（32 位溢出）此用例必然失败，故它是大文件断点/拖动播放的关键回归。
+     * @throws Exception 文件通道或 HTTP 异常
+     */
     @Test
     void canReadAnOffsetBeyondFourGiB() throws Exception {
         long offset = (1L << 32) + 51;
@@ -152,6 +221,16 @@ class MediaApiTests {
         assertThat(response.body()).containsExactly((byte) 14, (byte) 25, (byte) 38);
     }
 
+    /**
+     * 验收扫描「单作业复用」与「遍历失败仍保留索引」，覆盖探测失败、文件缺失与整库不可遍历三种降级。
+     * 前置：写入「秋色.mp4」与「损坏.mkv」两个样片文件，用 @MockitoBean MediaProbe 让正常文件探测
+     * 阻塞在 CountDownLatch、损坏文件直接抛 IOException，从而可观察并发触发时的作业状态。
+     * 断言意图：扫描运行中重复 triggerScan 返回同一个 job id（单作业、不重复起任务）；结束后 failures=1，
+     * 「秋色」仍可检索且元数据/流可用、「损坏」标记 probeStatus=failed（失败不删除索引）；删除损坏文件
+     * 再扫描 missing=1 但「秋色」id 不变；把整库临时移走使遍历失败时 state=failed，媒体详情仍 200 而
+     * 流为 404（文件不可达但索引保留）。全程证明失败不会清空既有索引。
+     * @throws Exception HTTP、文件或中断异常
+     */
     @Test
     void scanReusesOneJobAndPreservesTheIndexAfterAFailedTraversal() throws Exception {
         Path film = root().resolve("秋色.mp4");
@@ -205,6 +284,14 @@ class MediaApiTests {
         }
     }
 
+    /**
+     * 验收目录索引保留空文件夹、先排序后分页，以及「设为可写文件夹」前后建目录的权限变化。
+     * 前置：建「剧集」及其子目录「分组」，写入第10集/第2集两个文件并扫描完成。
+     * 断言意图：根下能列出「剧集」；按 size=1&page=1 分页时 total=3（含空文件夹）且首项是「第2集」
+     * （先按名称排序再分页，而非按 id）；未设可写范围时在「剧集」下建目录返回 403，PUT 设为可写后
+     * 返回 201、再次同名返回 409，呼应 StorageController 的仅本机/可写范围与同名冲突语义。
+     * @throws Exception HTTP 或文件异常
+     */
     @Test
     void catalogsPreserveEmptyFoldersAndSortBeforePagination() throws Exception {
         Path folder = Files.createDirectories(root().resolve("剧集"));
@@ -230,6 +317,16 @@ class MediaApiTests {
                 .statusCode()).isEqualTo(409);
     }
 
+    /**
+     * 验收下载、匿名播放票据与新旧播放会话各自独立的状态。
+     * 前置：写入并扫描「同步验收.mp4」，取得媒体 id。
+     * 断言意图：带 Range 的下载返回 206 且 Content-Disposition 含 attachment 与 filename*；未登录的
+     * 匿名客户端直接访问 /stream 返回 401，而用 /ticket 签出的 URL 可 206 且可重复使用（匿名票据授权）；
+     * 收藏 PUT 返回 204；创建 older/newer 两个播放会话后，用更大 seq 的 newer 覆盖、再用更小 seq 的
+     * older 与过期 seq 的 newer 写入，最终状态仍为 positionMs=2100（按 seq 拒绝乱序/过期更新，
+     * 新旧会话状态隔离），且收藏可见、历史 total≥2。
+     * @throws Exception HTTP 异常
+     */
     @Test
     void favoritesDownloadsAndNewerPlaybackSessionsKeepTheirOwnState() throws Exception {
         Path source = root().resolve("同步验收.mp4");
@@ -267,6 +364,13 @@ class MediaApiTests {
         assertThat(read(request("GET", "/api/me/history", null)).path("total").asInt()).isGreaterThanOrEqualTo(2);
     }
 
+    /**
+     * 验收新增音频格式进入同一播放队列并保持各自媒体类型、字幕与 nextId 串联。
+     * 前置：写入 FLAC/m4a/aac/ogg/oga/opus 六个音频样片及一个首曲的 WEBVTT 字幕，扫描完成。
+     * 断言意图：目录检索出 6 条且 kind 均为 audio；每条按扩展名返回正确的 Content-Type、Range 字节正确；
+     * /audio 上下文里除末条外 nextId 指向列表下一条（同一队列顺序）；首曲的 captions 可读出「验收字幕」。
+     * @throws Exception HTTP 或文件异常
+     */
     @Test
     void addedAudioFormatsAppearInTheSameQueueAndKeepTheirMediaType() throws Exception {
         var extensions = List.of("FLAC", "m4a", "aac", "ogg", "oga", "opus");
@@ -310,6 +414,16 @@ class MediaApiTests {
         }
     }
 
+    /**
+     * 验收阅读器需显式开启、漫画/归档/纯文本模式、损坏归档拒绝与版本化阅读进度。
+     * 前置：生成 PNG、纯文本（GB18030）、漫画 CBZ、混合 zip、含 ../ 越权条目的坏 CBZ 并扫描完成。
+     * 断言意图：默认目录不含可读项（需 includeReadable=true 才纳入）；漫画 manifest mode=comic、页按
+     * 1/2/10 自然序、页面字节与缩略图正确；混合 zip 为 archive；坏归档因路径穿越返回 422；阅读进度用
+     * manifest.revision 保存成功(204)、用过期 revision 再写返回 409（乐观锁版本化）；收藏漫画仅在
+     * includeReadable=true 时出现；纯文本按 offset/limit 分块返回 GB18030 与「继续阅读」、查询命中偏移正确，
+     * 且个人阅读列表同时含文本与漫画两条独立进度。
+     * @throws Exception HTTP、图像或文件异常
+     */
     @Test
     void readersOptInAndKeepSeparateVersionedProgress() throws Exception {
         Path comic = root().resolve("reader-comic.cbz");
@@ -377,6 +491,13 @@ class MediaApiTests {
         }
     }
 
+    /**
+     * 验收超大图片与漫画页返回原始字节、缩略图对超大图返回 422。
+     * 前置：生成 1200×55000 的二值 PNG（像素面积极大），分别作为独立图片与 CBZ 内页写入并扫描完成。
+     * 断言意图：/image 与 /pages/{id} 都返回与写入完全一致的原始字节（不重编码、不缩放）；独立图片的
+     * /thumbnail 因超出缩略图尺寸上限返回 422，证明超大图拒绝生成缩略图但仍可原样取用。
+     * @throws Exception HTTP、图像或文件异常
+     */
     @Test
     void returnsOriginalBytesForOversizedImagesAndComicPages() throws Exception {
         Path picture = root().resolve("reader-large-image.png");
@@ -409,6 +530,13 @@ class MediaApiTests {
         }
     }
 
+    /**
+     * 验收应用锁定画质配置时，兼容播放会话按请求返回 HDR 或经济画质。
+     * 前置：用 @MockitoBean 让指定影片探测返回 Main10/yuv420p10le/smpte2084 的 HEVC 4K 元数据，
+     * 写入样片并扫描完成。断言意图：对 keepQuality=true/false 两种输入，创建兼容会话均返回 202，
+     * 会话 quality 分别为 compatible 与 economy（未保留画质时回落经济档），并在 finally 中 DELETE 会话清理。
+     * @throws Exception HTTP 或文件异常
+     */
     @Test
     void servesTheRequestedHdrQualityWhenTheAppLocksTheProfile() throws Exception {
         Path film = root().resolve("manual-quality-hdr.mp4");
@@ -440,24 +568,50 @@ class MediaApiTests {
         }
     }
 
+    /**
+     * 以 includeReadable=true 检索指定名称的可读项并取首个 id，供各阅读器用例定位资源。
+     * @param name 文件名关键字
+     * @return 匹配到的媒体 id
+     * @throws Exception HTTP 异常
+     */
     private String readerId(String name) throws Exception {
         return read(request("GET", "/api/catalog?includeReadable=true&q=" + name, null)).path("items").path(0).path("id").asString();
     }
 
+    /**
+     * 向 ZipOutputStream 写入一个条目（名 + 内容），用于构造漫画/混合/损坏归档样本。
+     * @param zip 目标 zip 输出流
+     * @param name 条目名（可含 ../ 以构造越权坏样本）
+     * @param contents 条目字节
+     * @throws IOException 写入失败
+     */
     private static void addReaderEntry(ZipOutputStream zip, String name, byte[] contents) throws IOException {
         zip.putNextEntry(new ZipEntry(name));
         zip.write(contents);
         zip.closeEntry();
     }
 
+    /**
+     * @return @TempDir 下的媒体库根路径，与 @DynamicPropertySource 的 venus.media-root 一致
+     */
     private static Path root() {
         return temporary.resolve("媒体");
     }
 
+    /**
+     * @return 根目录下的样片文件路径「样片.mp4」，对应示例模式映射的 sample 资源
+     */
     private static Path sample() {
         return root().resolve("样片.mp4");
     }
 
+    /**
+     * 断言单段 Range 的状态码、Content-Range、Content-Length 与正文精确匹配。
+     * @param range Range 头取值
+     * @param contentRange 期望的 Content-Range
+     * @param bytes 期望正文（ASCII）
+     * @throws Exception HTTP 异常
+     */
     private void expectRange(String range, String contentRange, String bytes) throws Exception {
         var response = request("GET", SAMPLE_URL, range);
         assertThat(response.statusCode()).isEqualTo(206);
@@ -466,12 +620,22 @@ class MediaApiTests {
         assertThat(response.body()).isEqualTo(bytes.getBytes(StandardCharsets.US_ASCII));
     }
 
+    /**
+     * POST 触发一次扫描并断言 202，返回作业 id 用于验证单作业复用。
+     * @return 本次/当前扫描作业 id
+     * @throws Exception HTTP 异常
+     */
     private String triggerScan() throws Exception {
         var response = request("POST", SCAN_URL, null);
         assertThat(response.statusCode()).isEqualTo(202);
         return read(response).path("id").asString();
     }
 
+    /**
+     * 轮询 GET 扫描状态直到不再 running（最多 100 次、每次间隔 35ms），返回终态 JSON。
+     * @return 扫描终态（含 state/failures/missing 等计数）
+     * @throws Exception HTTP 异常；超时未完成抛 AssertionError
+     */
     private JsonNode finishScan() throws Exception {
         for (int attempt = 0; attempt < 100; attempt++) {
             var status = read(request("GET", SCAN_URL, null));
@@ -483,10 +647,24 @@ class MediaApiTests {
         throw new AssertionError("扫描任务未在规定时间内完成。");
     }
 
+    /**
+     * 把字节响应体解析为 Jackson JsonNode。
+     * @param response HTTP 字节响应
+     * @return 解析后的 JSON 树
+     */
     private JsonNode read(HttpResponse<byte[]> response) {
         return json.readTree(response.body());
     }
 
+    /**
+     * 通用请求构造器：拼接真实端口 URL、设置 10 秒超时；range 非空则加 Range 头，POST 额外带
+     * Content-Type 与 CSRF 头并发送空 JSON 体，其余方法发送空体。
+     * @param method HTTP 方法
+     * @param path 绝对路径
+     * @param range Range 头取值，可为 null
+     * @return 字节响应
+     * @throws Exception HTTP 发送异常
+     */
     private HttpResponse<byte[]> request(String method, String path, String range) throws Exception {
         var builder = HttpRequest.newBuilder(URI.create("http://127.0.0.1:" + port + path))
                 .timeout(Duration.ofSeconds(10));
@@ -502,6 +680,12 @@ class MediaApiTests {
         return HTTP.send(builder.build(), HttpResponse.BodyHandlers.ofByteArray());
     }
 
+    /**
+     * 取响应首个指定头值，缺失则抛异常（迫使测试显式断言关键响应头存在）。
+     * @param response HTTP 响应
+     * @param name 头名
+     * @return 首个头值
+     */
     private static String header(HttpResponse<?> response, String name) {
         return response.headers().firstValue(name).orElseThrow();
     }

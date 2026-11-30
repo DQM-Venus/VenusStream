@@ -80,6 +80,37 @@ try {
         throw "找不到 VenusStream 发布包：$jar"
     }
 
+    # 重新读取当前 Windows 用户保存的设置，兼容早于配置启动的资源管理器。
+    foreach ($name in 'VENUS_MEDIA_ROOT', 'VENUS_DATA_DIR', 'VENUS_FFPROBE', 'VENUS_FFMPEG') {
+        $value = [Environment]::GetEnvironmentVariable($name, 'User')
+        if ($value) { [Environment]::SetEnvironmentVariable($name, $value, 'Process') }
+    }
+    $setting = if ($env:VENUS_DATA_DIR) { $env:VENUS_DATA_DIR } else { 'data' }
+    $data = [IO.Path]::GetFullPath($(if ([IO.Path]::IsPathRooted($setting)) { $setting } else { Join-Path $appData $setting }))
+    $pendingRoot = Join-Path $data 'pending-library-root.json'
+    $change = $null
+    if (Test-Path -LiteralPath $pendingRoot -PathType Leaf) {
+        $change = [IO.File]::ReadAllText($pendingRoot, [Text.Encoding]::UTF8) | ConvertFrom-Json
+        $changeId = [Guid]::Empty
+        if (![Guid]::TryParseExact($change.id, 'D', [ref]$changeId) -or $change.clearRecords -isnot [bool] -or
+            $change.root -isnot [string] -or ![IO.Path]::IsPathRooted($change.root) -or
+            !(Test-Path -LiteralPath $change.root -PathType Container)) {
+            throw '待切换的资源库目录不可用，请重新选择目录。'
+        }
+        $requestArgument = "--venus.library-change-id=$changeId"
+        if ($running -and $running.CommandLine -notmatch ([regex]::Escape($requestArgument) + '(?=\s|$)')) {
+            throw '存在待执行的资源库切换。请先结束 VenusStream，再重新启动。'
+        }
+        Add-Type -AssemblyName System.IO.Compression.FileSystem
+        $zip = [IO.Compression.ZipFile]::OpenRead($jar)
+        try {
+            if (!$zip.GetEntry('BOOT-INF/classes/com/venus/stream/media/LibraryRootChange.class')) {
+                throw '当前服务端发布包版本较旧，请重新构建后再切换资源库。'
+            }
+        } finally { $zip.Dispose() }
+        $env:VENUS_MEDIA_ROOT = $change.root
+    }
+
     $webRetired = $env:VENUS_WEB_RETIRED -eq 'true' -or [Environment]::GetEnvironmentVariable('VENUS_WEB_RETIRED', 'User') -eq 'true'
     if (-not $running) {
         $javaw = $null
@@ -96,17 +127,17 @@ try {
             throw '找不到 Java。请安装 JDK 21，并设置 JAVA_HOME 或将其 bin 目录加入 PATH。'
         }
 
-        # 重新读取当前 Windows 用户保存的设置，兼容早于配置启动的资源管理器。
-        foreach ($name in 'VENUS_MEDIA_ROOT', 'VENUS_DATA_DIR', 'VENUS_FFPROBE', 'VENUS_FFMPEG') {
-            $value = [Environment]::GetEnvironmentVariable($name, 'User')
-            if ($value) { [Environment]::SetEnvironmentVariable($name, $value, 'Process') }
-        }
-
         [IO.Directory]::CreateDirectory($appData) | Out-Null
         $address = if ($webRetired) { '127.0.0.1' } else { '0.0.0.0' }
         $arguments = @('-jar', ('"' + $jar + '"'), "--server.address=$address", "--server.port=$port",
             '--server.ssl.enabled=false', '--venus.lan-http=true', "--venus.app-https-port=$appPort",
             "--venus.web-retired=$($webRetired.ToString().ToLowerInvariant())", ('"--logging.file.name=' + $log + '"'))
+        if ($change) {
+            $arguments += @($requestArgument, "--venus.library-change-clear-records=$($change.clearRecords.ToString().ToLowerInvariant())")
+            if ($change.previous) {
+                $arguments += ('"--venus.previous-library-root=' + $change.previous.Replace('\', '/') + '"')
+            }
+        }
         Start-Process -FilePath $javaw -ArgumentList $arguments -WorkingDirectory $appData -WindowStyle Hidden
         Write-Host '正在启动 VenusStream，请稍候。'
     }
@@ -128,6 +159,15 @@ try {
     $running = Get-VenusProcess
     if (-not $ready -or -not $running) {
         throw "VenusStream 启动超时。请查看日志：$log"
+    }
+    if ($change -and $running.CommandLine -match ([regex]::Escape($requestArgument) + '(?=\s|$)') -and
+        [IO.File]::Exists($pendingRoot)) {
+        $currentChange = [IO.File]::ReadAllText($pendingRoot, [Text.Encoding]::UTF8) | ConvertFrom-Json
+        if ($currentChange.id -eq $change.id) {
+            [Environment]::SetEnvironmentVariable('VENUS_MEDIA_ROOT', $change.root, 'User')
+            [IO.File]::Delete($pendingRoot)
+            Write-Host "资源库已切换到 $($change.root)，正在重新扫描。"
+        }
     }
 
     Enable-PrivateLanFirewall $running.ExecutablePath $appPort
