@@ -22,6 +22,7 @@ import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
@@ -75,13 +76,14 @@ internal enum class VideoOrientation(val label: String, val androidMode: Int) {
 
 class NativeActivity : ComponentActivity() {
     private val model by viewModels<LibraryModel>()
+    private val updates by viewModels<AppUpdates>()
     internal var readerKeyHandler: ((KeyEvent) -> Boolean)? = null
     private val readerKeysDown = mutableSetOf<Int>()
     private var inPip by mutableStateOf(false)
     private var full by mutableStateOf(false)
     private var videoOrientation by mutableStateOf(VideoOrientation.Automatic)
     private var pendingLink by mutableStateOf<String?>(null)
-    private var desktopLyricsFor by mutableStateOf<String?>(null)
+    private var desktopLyricsFor by mutableStateOf<NowPlaying?>(null)
     private var desktopLyricsRequest: String? = null
     private var backgrounded by mutableStateOf(false)
     private val desktopOverlay by lazy {
@@ -118,31 +120,42 @@ class NativeActivity : ComponentActivity() {
         } ?: VideoOrientation.Automatic
         setContent {
             VenusTheme {
+                LaunchedEffect(Unit) { updates.checkOnLaunch() }
                 val favoriteState = rememberSaveableStateHolder()
+                val libraryState = rememberSaveableStateHolder()
                 val player = model.player
-                val videoVisible = model.showPlayer && player?.audio == false
+                val videoVisible = model.showPlayer && player?.audio == false && !model.downloadsOpen
                 LaunchedEffect(videoVisible, inPip) {
                     if (full && !videoVisible) fullscreen(false)
                 }
-                BackHandler(model.showPlayer || model.reader != null || model.section != Section.Home || model.selected != null) {
+                BackHandler(model.showPlayer || model.reader != null || model.section != Section.Home ||
+                    model.selected != null || model.selection.isNotEmpty() || model.downloadsOpen) {
                     if (full) fullscreen(false) else model.back()
                 }
                 when {
                     inPip && player != null -> CaptionPicture(player)
+                    model.downloadsOpen -> DownloadsScreen(model.downloads) { model.downloadsOpen = false }
                     model.showPlayer && player != null -> PlayerScreen(
                         player, full, { fullscreen(!full) }, videoOrientation, ::changeVideoOrientation,
                         { if (full) fullscreen(false); model.hidePlayer() },
-                        { pictureInPicture(player) }, desktopLyricsFor == player.entry.id,
+                        { pictureInPicture(player) }, desktopLyricsFor === player,
                         { toggleDesktopLyrics(player) }, model::stopAudio, { openOriginal(player) }
                     )
                     model.reader != null && model.api != null -> {
                         val entry = model.reader!!
-                        ReaderScreen(entry, model.api!!, model.sort, model::closeReader, model::favorite, model::saveReading)
+                        ReaderScreen(entry, model.api!!, model.sort, model::closeReader, model::favorite,
+                            model::saveReading, ::downloadFromReader)
                     }
                     model.api == null -> PairScreen(model, pendingLink,
                         { pendingLink = null }, { scan() }, model::pair)
-                    else -> LibraryScreen(model, ::play, pendingLink, { pendingLink = null }, favoriteState)
+                    else -> libraryState.SaveableStateProvider("library") {
+                        LibraryActions(model, ::requestNotifications) { download, changeDownloadLocation ->
+                            LibraryScreen(model, ::play, pendingLink, { pendingLink = null }, favoriteState, download,
+                                changeDownloadLocation, updates)
+                        }
+                    }
                 }
+                if (!inPip) AppUpdatePrompt(updates)
             }
         }
         val library = model
@@ -150,8 +163,8 @@ class NativeActivity : ComponentActivity() {
             snapshotFlow {
                 val player = library.player
                 val owner = desktopLyricsFor
-                val available = player?.audio == true && player.entry.id == owner && player.captionTrack != null
-                val text = if (available && backgrounded && !inPip) {
+                val available = player?.audio == true && player === owner
+                val text = if (available && player.captionTrack != null && backgrounded && !inPip) {
                     player.captions.getOrNull(player.audioCaptionFrame().current)?.text ?: player.audioCaptionPlaceholder()
                 } else null
                 Triple(owner, available, text)
@@ -194,6 +207,10 @@ class NativeActivity : ComponentActivity() {
     }
 
     private fun dispatch(intent: Intent?) {
+        if (intent?.action == "com.venus.stream.DOWNLOADS") {
+            if (model.showPlayer && model.player?.audio == false) model.hidePlayer()
+            model.downloadsOpen = true
+        }
         if (intent?.action == Intent.ACTION_VIEW && intent.data?.host == "pair") {
             pendingLink = intent.dataString
         }
@@ -207,7 +224,20 @@ class NativeActivity : ComponentActivity() {
 
     private fun play(entry: LibraryEntry) {
         model.play(entry)
-        if (entry.kind == "audio" && android.os.Build.VERSION.SDK_INT >= 33 &&
+        if (entry.kind == "audio") requestNotifications()
+    }
+
+    private fun downloadFromReader(entry: LibraryEntry): Boolean {
+        val api = model.api ?: return false
+        val folder = model.downloadLocation?.takeIf(contentResolver::canUseDownloadFolder) ?: return false
+        model.downloads.enqueue(listOf(entry), folder, api)
+        android.widget.Toast.makeText(this, "已加入下载队列", android.widget.Toast.LENGTH_SHORT).show()
+        requestNotifications()
+        return true
+    }
+
+    private fun requestNotifications() {
+        if (android.os.Build.VERSION.SDK_INT >= 33 &&
             checkSelfPermission(android.Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED) {
             val preferences = getSharedPreferences("venus-ui", MODE_PRIVATE)
             if (!preferences.getBoolean("asked-notifications", false)) {
@@ -282,7 +312,7 @@ class NativeActivity : ComponentActivity() {
     }
 
     private fun toggleDesktopLyrics(player: NowPlaying) {
-        if (desktopLyricsFor == player.entry.id) {
+        if (desktopLyricsFor === player) {
             desktopLyricsFor = null
         } else if (player.audio && player.captionTrack != null) {
             if (Settings.canDrawOverlays(this)) {
@@ -302,7 +332,7 @@ class NativeActivity : ComponentActivity() {
 
     private fun activateDesktopLyrics(player: NowPlaying) {
         player.subtitlePanel = false
-        desktopLyricsFor = player.entry.id
+        desktopLyricsFor = player
         moveTaskToBack(true)
     }
 
@@ -314,7 +344,10 @@ class NativeActivity : ComponentActivity() {
     override fun onStop() {
         super.onStop()
         backgrounded = !isChangingConfigurations
-        if (!isChangingConfigurations && !inPip) model.player?.takeUnless { it.audio }?.pause()
+        if (!isChangingConfigurations && !inPip) model.player?.takeUnless { it.audio }?.let {
+            it.cancelAutoNext()
+            it.pause()
+        }
     }
 
     override fun onStart() {
@@ -389,7 +422,8 @@ private fun Section.icon(): ImageVector = when (this) {
 
 @Composable
 private fun LibraryScreen(model: LibraryModel, play: (LibraryEntry) -> Unit, pending: String?, clear: () -> Unit,
-                          favoriteState: SaveableStateHolder) {
+                          favoriteState: SaveableStateHolder, download: (List<LibraryEntry>) -> Unit,
+                          changeDownloadLocation: () -> Unit, updates: AppUpdates) {
     val chosen = model.selected
     val player = model.player
     val showNavigation = chosen == null
@@ -398,22 +432,27 @@ private fun LibraryScreen(model: LibraryModel, play: (LibraryEntry) -> Unit, pen
             val split = maxWidth >= 840.dp
             val content: @Composable () -> Unit = {
                 Column(Modifier.fillMaxSize().statusBarsPadding().navigationBarsPadding()) {
+                    if (model.selection.isNotEmpty()) SelectionBar(model, download)
                     Row(Modifier.weight(1f).fillMaxWidth()) {
                         if (showNavigation || split) {
                             val width = Modifier.weight(if (split && chosen != null) .56f else 1f)
                             if (model.section == Section.Settings) {
-                                SettingsScreen(model, Modifier.weight(1f), pending, clear)
+                                SettingsScreen(model, Modifier.weight(1f), pending, clear, changeDownloadLocation, updates)
                             } else if (model.section == Section.Favorites) {
                                 favoriteState.SaveableStateProvider(model.favoriteCategory.key) {
-                                    FavoritesScreen(model, width)
+                                    FavoritesScreen(model, width, play)
                                 }
                             } else {
-                                BrowseScreen(model, width)
+                                favoriteState.SaveableStateProvider(listOf(model.section, model.folder.id, model.search,
+                                    model.sort).joinToString("|", prefix = "browse|")) {
+                                    BrowseScreen(model, width, play)
+                                }
                             }
                         }
                         if (chosen != null && (split || !showNavigation)) {
                             if (split) VerticalDivider(color = Hairline)
-                            DetailScreen(model, chosen, play, Modifier.weight(if (split) .44f else 1f))
+                            DetailScreen(model, chosen, play, { download(listOf(chosen)) },
+                                Modifier.weight(if (split) .44f else 1f))
                         }
                     }
                     if (player?.audio == true) MiniAudio(player, { model.play(player.entry) }, model::stopAudio)
@@ -437,7 +476,7 @@ private fun LibraryScreen(model: LibraryModel, play: (LibraryEntry) -> Unit, pen
 }
 
 @Composable
-private fun BrowseScreen(model: LibraryModel, modifier: Modifier) {
+private fun BrowseScreen(model: LibraryModel, modifier: Modifier, play: (LibraryEntry) -> Unit) {
     val section = model.section
     val home = section == Section.Home
     var showSearch by rememberSaveable { mutableStateOf(false) }
@@ -445,7 +484,6 @@ private fun BrowseScreen(model: LibraryModel, modifier: Modifier) {
     var sortMenu by remember { mutableStateOf(false) }
     LaunchedEffect(model.search) { if (model.search != searchText) searchText = model.search }
     val state = rememberLazyListState()
-    LaunchedEffect(section, model.folder.id, model.search, model.sort) { state.scrollToItem(0) }
     BoxWithConstraints(modifier.fillMaxHeight()) {
         val columns = when {
             maxWidth >= 950.dp -> 4
@@ -464,6 +502,7 @@ private fun BrowseScreen(model: LibraryModel, modifier: Modifier) {
                         Icon(Icons.Default.Search, "搜索")
                     }
                     IconButton(onClick = model::refresh) { Icon(Icons.Default.Refresh, "刷新") }
+                    IconControl(ControlIcons.Download, "下载队列", { model.downloadsOpen = true })
                 }
                 if (showSearch && section in setOf(Section.Home, Section.Folders)) {
                     OutlinedTextField(searchText, { searchText = it }, label = { Text("搜索媒体库") },
@@ -487,7 +526,7 @@ private fun BrowseScreen(model: LibraryModel, modifier: Modifier) {
                         fontWeight = FontWeight.SemiBold, modifier = Modifier.padding(top = 6.dp, bottom = 12.dp))
                     LazyRow(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
                         items(model.continuing, key = { it.id }) { entry ->
-                            EntryItem(model, entry, Modifier.width(218.dp), true)
+                            EntryItem(model, entry, Modifier.width(218.dp), true, play)
                         }
                     }
                 }
@@ -498,7 +537,7 @@ private fun BrowseScreen(model: LibraryModel, modifier: Modifier) {
                         fontWeight = FontWeight.SemiBold, modifier = Modifier.padding(top = 6.dp, bottom = 12.dp))
                     LazyRow(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
                         items(model.reading, key = { it.id }) { entry ->
-                            EntryItem(model, entry, Modifier.width(218.dp), true)
+                            EntryItem(model, entry, Modifier.width(218.dp), true, play)
                         }
                     }
                 }
@@ -538,7 +577,7 @@ private fun BrowseScreen(model: LibraryModel, modifier: Modifier) {
             }
             items(model.entries.chunked(columns)) { rows ->
                 Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                    rows.forEach { item -> EntryItem(model, item, Modifier.weight(1f), columns > 1) }
+                    rows.forEach { item -> EntryItem(model, item, Modifier.weight(1f), columns > 1, play) }
                     repeat(columns - rows.size) { Spacer(Modifier.weight(1f)) }
                 }
             }
@@ -549,22 +588,28 @@ private fun BrowseScreen(model: LibraryModel, modifier: Modifier) {
 }
 
 @Composable
-private fun EntryItem(model: LibraryModel, item: LibraryEntry, modifier: Modifier, tile: Boolean) {
-    val chosen = model.selected?.id == item.id
+private fun EntryItem(model: LibraryModel, item: LibraryEntry, modifier: Modifier, tile: Boolean, play: (LibraryEntry) -> Unit) {
+    val chosen = item.id in model.selection || model.selected?.id == item.id
     val shape = RoundedCornerShape(14.dp)
     val base = modifier.clip(shape).background(if (chosen) Color(0xFF283342) else SurfaceRaised)
         .border(1.dp, if (chosen) Amber.copy(alpha = .7f) else Hairline.copy(alpha = .45f), shape)
-        .clickable { model.select(item) }
+        .combinedClickable(onClick = { model.open(item, play) },
+            onLongClickLabel = "文件操作",
+            onLongClick = if (item.kind == "folder") null else ({ model.hold(item) }))
     if (tile && item.kind in setOf("video", "image", "archive")) {
         Column(base) {
             Artwork(model, item, Modifier.fillMaxWidth().aspectRatio(1.85f))
-            EntryLabel(item, Modifier.padding(horizontal = 12.dp, vertical = 9.dp))
+            Row(Modifier.padding(start = 12.dp), verticalAlignment = Alignment.CenterVertically) {
+                EntryLabel(item, Modifier.weight(1f).padding(vertical = 9.dp))
+                EntryActionButton(model, item)
+            }
         }
     } else {
         Row(base.padding(10.dp).heightIn(min = 56.dp), verticalAlignment = Alignment.CenterVertically) {
             Artwork(model, item, Modifier.size(62.dp, 42.dp).clip(RoundedCornerShape(7.dp)))
             Spacer(Modifier.width(10.dp))
             EntryLabel(item, Modifier.weight(1f))
+            EntryActionButton(model, item)
         }
     }
 }
@@ -608,7 +653,8 @@ internal fun Artwork(model: LibraryModel, item: LibraryEntry, modifier: Modifier
 }
 
 @Composable
-private fun DetailScreen(model: LibraryModel, item: LibraryEntry, play: (LibraryEntry) -> Unit, modifier: Modifier) {
+private fun DetailScreen(model: LibraryModel, item: LibraryEntry, play: (LibraryEntry) -> Unit,
+                         download: () -> Unit, modifier: Modifier) {
     Column(modifier.fillMaxHeight().verticalScroll(rememberScrollState()).padding(20.dp),
         verticalArrangement = Arrangement.spacedBy(14.dp)) {
         IconButton({ model.back() }) { Icon(Icons.AutoMirrored.Filled.ArrowBack, "返回") }
@@ -624,6 +670,7 @@ private fun DetailScreen(model: LibraryModel, item: LibraryEntry, play: (Library
                 Icon(if (item.favorite) Icons.Default.Favorite else Icons.Default.FavoriteBorder,
                     if (item.favorite) "取消收藏" else "收藏", tint = if (item.favorite) Amber else Muted)
             }
+            IconControl(ControlIcons.Download, "下载原文件", download, enabled = item.available)
             if (item.available && item.position > 0) Text(clock(item.position), color = Muted)
         }
         if (!item.available) Text("此文件已移除。", color = Muted)
@@ -631,7 +678,8 @@ private fun DetailScreen(model: LibraryModel, item: LibraryEntry, play: (Library
 }
 
 @Composable
-private fun SettingsScreen(model: LibraryModel, modifier: Modifier, pending: String?, clear: () -> Unit) {
+private fun SettingsScreen(model: LibraryModel, modifier: Modifier, pending: String?, clear: () -> Unit,
+                           changeDownloadLocation: () -> Unit, updates: AppUpdates) {
     val server = model.api?.binding?.server
     var address by remember(server) { mutableStateOf(server?.let { "${it.host}:${it.port}" }.orEmpty()) }
     var confirm by rememberSaveable { mutableStateOf(false) }
@@ -642,6 +690,8 @@ private fun SettingsScreen(model: LibraryModel, modifier: Modifier, pending: Str
             trailingIcon = { IconControl(Icons.Default.Check, "验证并保存地址", { model.updateAddress(address) },
                 enabled = !model.pairing && address.isNotBlank()) },
             singleLine = true, modifier = Modifier.fillMaxWidth().widthIn(max = 480.dp))
+        DownloadLocationSetting(model.downloadLocation, changeDownloadLocation)
+        AppUpdateSetting(updates)
         if (model.notice.isNotBlank()) Text(model.notice, color = Muted)
         IconControl(ControlIcons.Exit, "移除本机绑定", { confirm = true })
         if (pending != null) {

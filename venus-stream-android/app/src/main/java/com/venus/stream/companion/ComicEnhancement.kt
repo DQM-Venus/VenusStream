@@ -11,6 +11,7 @@ import androidx.compose.runtime.remember
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.asComposeRenderEffect
 import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.platform.LocalDensity
 import androidx.core.content.edit
 
 internal const val MAX_COMIC_CONTRAST = 20
@@ -51,20 +52,23 @@ internal fun comicSharpen(value: Int): Modifier {
 @RequiresApi(Build.VERSION_CODES.TIRAMISU)
 @Composable
 private fun runtimeSharpen(value: Int): Modifier {
-    val shader = remember { lazy { RuntimeShader(SHARPEN_SHADER) } }
     if (value == 0) return Modifier
-    val effect = remember(value) {
-        val program = shader.value
-        program.setFloatUniform("strength", value / 100f * .65f)
+    val shader = remember { RuntimeShader(SHARPEN_SHADER) }
+    val radius = (LocalDensity.current.density * .72f).coerceIn(1.25f, 2.5f)
+    val effect = remember(value, radius) {
+        val program = shader
+        program.setFloatUniform("strength", value / 100f * 1.65f)
+        program.setFloatUniform("radius", radius)
         RenderEffect.createRuntimeShaderEffect(program, "page").asComposeRenderEffect()
     }
     return Modifier.graphicsLayer { renderEffect = effect }
 }
 
-// 在整页合成后处理亮度细节，限制强边缘的增益并保留透明边缘。
+// 在阅读视口合成后增强亮度细节，让分块交界共用同一组邻域像素。
 private const val SHARPEN_SHADER = """
     uniform shader page;
     uniform float strength;
+    uniform float radius;
 
     half luma(half3 color) {
         return dot(color, half3(0.2126, 0.7152, 0.0722));
@@ -73,10 +77,10 @@ private const val SHARPEN_SHADER = """
     half4 main(float2 position) {
         half4 center = page.eval(position);
         if (center.a < 0.99) return center;
-        half4 left = page.eval(position - float2(1.0, 0.0));
-        half4 right = page.eval(position + float2(1.0, 0.0));
-        half4 top = page.eval(position - float2(0.0, 1.0));
-        half4 bottom = page.eval(position + float2(0.0, 1.0));
+        half4 left = page.eval(position - float2(radius, 0.0));
+        half4 right = page.eval(position + float2(radius, 0.0));
+        half4 top = page.eval(position - float2(0.0, radius));
+        half4 bottom = page.eval(position + float2(0.0, radius));
         if (min(min(left.a, right.a), min(top.a, bottom.a)) < 0.99) return center;
 
         half mid = luma(center.rgb);
@@ -86,7 +90,9 @@ private const val SHARPEN_SHADER = """
         half verticalHigh = max(luma(top.rgb), luma(bottom.rgb));
         half range = max(mid, max(horizontalHigh, verticalHigh)) - min(mid, min(horizontalLow, verticalLow));
         half average = (horizontalLow + horizontalHigh + verticalLow + verticalHigh) * 0.25;
-        half detail = (mid - average) * half(strength) * (1.0 - smoothstep(0.08, 0.55, range));
-        return half4(clamp(center.rgb + clamp(detail, -0.05, 0.05), 0.0, center.a), center.a);
+        half edgeGain = 1.0 - 0.55 * smoothstep(0.25, 0.9, range);
+        half detail = (mid - average) * half(strength) * edgeGain;
+        half limit = min(0.115, range * 0.35);
+        return half4(clamp(center.rgb + clamp(detail, -limit, limit), 0.0, center.a), center.a);
     }
 """

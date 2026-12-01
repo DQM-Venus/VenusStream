@@ -34,7 +34,7 @@ import kotlinx.coroutines.launch
 @Composable
 internal fun ReaderScreen(entry: LibraryEntry, api: DeviceApi, sort: BrowseSort,
                           close: () -> Unit, favorite: (LibraryEntry) -> Unit,
-                          save: (String, ReadPosition) -> Unit) {
+                          save: (String, ReadPosition) -> Unit, queueDownload: (LibraryEntry) -> Boolean) {
     val data = remember(api, entry.id) { ReaderData(api) }
     var book by remember(entry.id) { mutableStateOf<ReadManifest?>(null) }
     var saved by remember(entry.id) { mutableStateOf<ReadPosition?>(null) }
@@ -76,7 +76,7 @@ internal fun ReaderScreen(entry: LibraryEntry, api: DeviceApi, sort: BrowseSort,
         format = selectedPhoto.name.substringAfterLast('.'),
         favorite = photoFavorites[selectedPhoto.id] ?: selectedPhoto.favorite) else entry
     val export = {
-        if (downloadStatus == null) {
+        if (downloadStatus == null && !queueDownload(photo)) {
             exportId = photo.id
             download.launch("${photo.title}.${photo.format}")
         }

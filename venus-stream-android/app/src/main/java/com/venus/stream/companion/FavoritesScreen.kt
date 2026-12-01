@@ -4,7 +4,7 @@ import android.graphics.Bitmap
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
-import androidx.compose.foundation.clickable
+import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.grid.GridCells
 import androidx.compose.foundation.lazy.grid.GridItemSpan
@@ -15,7 +15,6 @@ import androidx.compose.foundation.selection.selectable
 import androidx.compose.foundation.selection.selectableGroup
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.filled.Favorite
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material3.*
 import androidx.compose.runtime.Composable
@@ -36,7 +35,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 
 @Composable
-internal fun FavoritesScreen(model: LibraryModel, modifier: Modifier) {
+internal fun FavoritesScreen(model: LibraryModel, modifier: Modifier, play: (LibraryEntry) -> Unit) {
     val category = model.favoriteCategory
     val scroll = rememberLazyGridState()
     BoxWithConstraints(modifier.fillMaxHeight()) {
@@ -49,6 +48,7 @@ internal fun FavoritesScreen(model: LibraryModel, modifier: Modifier) {
                     fontWeight = FontWeight.SemiBold)
                 IconControl(ControlIcons.History, "播放历史", { model.navigate(Section.History) }, tint = Muted)
                 IconControl(Icons.Default.Refresh, "刷新收藏", model::refresh, tint = Muted)
+                IconControl(ControlIcons.Download, "下载队列", { model.downloadsOpen = true })
             }
             Row(Modifier.padding(horizontal = edge).widthIn(max = 480.dp).fillMaxWidth().selectableGroup()) {
                 FavoriteCategory.entries.forEach { tab ->
@@ -81,7 +81,7 @@ internal fun FavoritesScreen(model: LibraryModel, modifier: Modifier) {
                     }
                 }
                 items(model.entries, key = { it.id }) { entry ->
-                    FavoriteCard(model, entry, tablet)
+                    FavoriteCard(model, entry, tablet, play)
                 }
                 if (model.loading || model.classifyingFavorites) item(span = { GridItemSpan(maxLineSpan) }) {
                     Column(Modifier.padding(vertical = 10.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -101,7 +101,7 @@ internal fun FavoritesScreen(model: LibraryModel, modifier: Modifier) {
 }
 
 @Composable
-private fun FavoriteCard(model: LibraryModel, entry: LibraryEntry, tablet: Boolean) {
+private fun FavoriteCard(model: LibraryModel, entry: LibraryEntry, tablet: Boolean, play: (LibraryEntry) -> Unit) {
     val style = entry.favoriteCategory.ifBlank {
         when (entry.kind) {
             "video", "audio" -> entry.kind
@@ -113,19 +113,17 @@ private fun FavoriteCard(model: LibraryModel, entry: LibraryEntry, tablet: Boole
         }
     }
     val shape = RoundedCornerShape(14.dp)
-    val open = Modifier.fillMaxWidth().clip(shape).clickable(enabled = entry.available) { model.select(entry) }
-    val remove: @Composable () -> Unit = {
-        IconControl(Icons.Default.Favorite, "取消收藏 ${entry.title}", { model.favorite(entry) },
-            enabled = entry.id !in model.changingFavorites, tint = Amber)
-    }
-    Surface(open, shape = shape, color = SurfaceRaised) {
+    val open = Modifier.fillMaxWidth().clip(shape).combinedClickable(
+        onClick = { model.open(entry, play) }, onLongClickLabel = "文件操作",
+        onLongClick = { model.hold(entry) })
+    Surface(open, shape = shape, color = if (entry.id in model.selection) Color(0xFF283342) else SurfaceRaised) {
         if (tablet) {
             Column {
                 FavoriteArtwork(model, entry, style, Modifier.fillMaxWidth().height(126.dp).padding(10.dp), true)
                 Row(Modifier.fillMaxWidth().heightIn(min = 66.dp).padding(start = 12.dp, end = 3.dp),
                     verticalAlignment = Alignment.CenterVertically) {
                     EntryLabel(entry, Modifier.weight(1f).padding(vertical = 8.dp))
-                    remove()
+                    EntryActionButton(model, entry)
                 }
             }
         } else {
@@ -133,7 +131,7 @@ private fun FavoriteCard(model: LibraryModel, entry: LibraryEntry, tablet: Boole
                 verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(9.dp)) {
                 FavoriteArtwork(model, entry, style, Modifier.width(88.dp).height(80.dp), false)
                 EntryLabel(entry, Modifier.weight(1f).padding(vertical = 10.dp))
-                remove()
+                EntryActionButton(model, entry)
             }
         }
     }

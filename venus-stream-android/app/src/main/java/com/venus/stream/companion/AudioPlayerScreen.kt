@@ -38,7 +38,7 @@ import kotlin.math.abs
 @Composable
 internal fun AudioPlayerScreen(
     now: NowPlaying, close: () -> Unit, pip: () -> Unit, desktopLyrics: Boolean,
-    toggleDesktopLyrics: () -> Unit, stop: () -> Unit, settings: () -> Unit, subtitles: () -> Unit
+    toggleDesktopLyrics: () -> Unit, stop: () -> Unit, settings: () -> Unit, subtitles: () -> Unit, queue: () -> Unit
 ) {
     Surface(Modifier.fillMaxSize(), color = Night, contentColor = MaterialTheme.colorScheme.onSurface) {
         Column(Modifier.fillMaxSize().safeDrawingPadding()) {
@@ -46,6 +46,7 @@ internal fun AudioPlayerScreen(
                 verticalAlignment = Alignment.CenterVertically) {
                 IconControl(Icons.AutoMirrored.Filled.ArrowBack, "收起播放器", close)
                 Spacer(Modifier.weight(1f))
+                IconControl(ControlIcons.Queue, "播放队列", queue)
                 IconControl(ControlIcons.Stop, "停止音频", stop)
             }
             BoxWithConstraints(Modifier.fillMaxWidth().weight(1f).padding(horizontal = 18.dp)) {
@@ -102,11 +103,15 @@ private fun AudioControls(
         Timeline(now)
         Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.Center,
             verticalAlignment = Alignment.CenterVertically) {
+            IconControl(ControlIcons.Previous, "上一首", { now.previousEntry?.let(now::playFromQueue) },
+                enabled = now.previousEntry != null)
             AudioSkipButton(now, false)
-            Spacer(Modifier.width(16.dp))
+            Spacer(Modifier.width(5.dp))
             PlaybackButton(now, primary = true)
-            Spacer(Modifier.width(16.dp))
+            Spacer(Modifier.width(5.dp))
             AudioSkipButton(now, true)
+            IconControl(ControlIcons.Next, "下一首", { now.nextEntry?.let(now::playFromQueue) },
+                enabled = now.nextEntry != null)
         }
         Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(16.dp, Alignment.CenterHorizontally),
             verticalAlignment = Alignment.CenterVertically) {

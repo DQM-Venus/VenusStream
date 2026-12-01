@@ -222,8 +222,8 @@ class AppSecurity {
                         || uri.matches("/api/me/(?:favorites|continue|history|media/[^/]+|reading(?:/[^/]+)?)")
                         // 第 4 段：/api/reader/{id} 允许阅读器主信息，以及 gallery/image/thumbnail/text/download/pages/{pageId} 等只读子资源。
                         || uri.matches("/api/reader/[^/]+(?:/(?:gallery|image|thumbnail|text|download|pages/[^/]+))?")
-                        // 第 5 段：/api/media/{id} 允许媒体详情，及 stream/thumbnail/audio/neighbors/captions/{trackId}/video-subtitles/{stream}/compatible 等播放只读子资源。
-                        || uri.matches("/api/media/[^/]+(?:/(?:stream|thumbnail|audio|neighbors|(?:captions|video-subtitles)/[^/]+|compatible/[^/]+(?:/[^/]+)?))?");
+                        // 第 5 段：媒体详情、原文件下载和播放所需的只读子资源。
+                        || uri.matches("/api/media/[^/]+(?:/(?:stream|download|thumbnail|audio|neighbors|queue|(?:captions|video-subtitles)/[^/]+|compatible/[^/]+(?:/[^/]+)?))?");
             }
             // 写操作按方法分组，逐一列出 App 确需调用的端点，未列出的一律拒绝。
             return switch (method) {

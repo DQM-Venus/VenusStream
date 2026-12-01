@@ -41,6 +41,7 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.async
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
@@ -116,6 +117,12 @@ internal class AudioHistory(private val player: Player) : Player.Listener, AutoC
         }
     }
 
+    override fun onPositionDiscontinuity(oldPosition: Player.PositionInfo, newPosition: Player.PositionInfo, reason: Int) {
+        if (oldPosition.mediaItem?.mediaId != lastId || oldPosition.mediaItem?.mediaId == newPosition.mediaItem?.mediaId) return
+        lastPosition = oldPosition.positionMs
+        lastEnded = reason == Player.DISCONTINUITY_REASON_AUTO_TRANSITION
+    }
+
     override fun onEvents(player: Player, events: Player.Events) {
         val item = player.currentMediaItem
         val id = item?.mediaId?.takeIf { it.startsWith("native:") }
@@ -161,12 +168,29 @@ internal class AudioHistory(private val player: Player) : Player.Listener, AutoC
 internal class NowPlaying(
     context: Context,
     private val api: DeviceApi,
-    val entry: LibraryEntry,
-    private val onRevoked: () -> Unit
+    initial: LibraryEntry,
+    private val onRevoked: () -> Unit,
+    private val onVideoChange: (NowPlaying, LibraryEntry) -> Unit,
+    previousVideo: NowPlaying? = null
 ) : AutoCloseable, Player.Listener {
     private val app = context.applicationContext
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
-    val audio = entry.kind == "audio"
+    val audio = initial.kind == "audio"
+    var entry by mutableStateOf(initial)
+        private set
+    var queue: List<LibraryEntry> by mutableStateOf(previousVideo?.queue ?: listOf(initial))
+        private set
+    private val queueIndex get() = queue.indexOfFirst { it.id == entry.id }
+    val previousEntry get() = queue.getOrNull(queueIndex - 1)
+    val nextEntry get() = queueIndex.takeIf { it >= 0 }?.let { queue.getOrNull(it + 1) }
+    val ended get() = player?.playbackState == Player.STATE_ENDED && !compatibleContinues
+    private val playbackPreferences = app.getSharedPreferences("venus-ui", Context.MODE_PRIVATE)
+    var videoAutoNext by mutableStateOf(playbackPreferences.getBoolean("video-auto-next", false))
+        private set
+    var nextCountdown by mutableStateOf<Int?>(null)
+        private set
+    private var nextJob: Job? = null
+    private var audioDetailsJob: Job? = null
     var player: Player? by mutableStateOf(null)
         private set
     var phase by mutableStateOf(PlayerPhase.Loading)
@@ -189,9 +213,9 @@ internal class NowPlaying(
         private set
     var playing by mutableStateOf(false)
         private set
-    var quality by mutableStateOf(Quality.Original)
+    var quality: Quality by mutableStateOf(previousVideo?.quality ?: Quality.Original)
         private set
-    var decoder by mutableStateOf(VideoDecoder.Auto)
+    var decoder: VideoDecoder by mutableStateOf(previousVideo?.decoder ?: VideoDecoder.Auto)
         private set
     var activeDecoder by mutableStateOf<VideoDecoder?>(null)
         private set
@@ -234,7 +258,7 @@ internal class NowPlaying(
         private set
     var audioIndex by mutableStateOf<Int?>(null)
         private set
-    var rate by mutableFloatStateOf(1f)
+    var rate: Float by mutableFloatStateOf(previousVideo?.rate ?: 1f)
         private set
     var subtitlePanel by mutableStateOf(false)
     private var originDuration = 0L
@@ -254,7 +278,7 @@ internal class NowPlaying(
     private val openedAt = SystemClock.elapsedRealtime()
     private var preparingQuality: Quality? = null
     private var closed = false
-    private val mediaPath = "/api/media/${entry.id}"
+    private val mediaPath get() = "/api/media/${entry.id}"
     private val controllerFuture = if (audio) MediaController.Builder(app,
         SessionToken(app, ComponentName(app, AudioService::class.java)))
         .setListener(object : MediaController.Listener {
@@ -268,7 +292,7 @@ internal class NowPlaying(
     private var videoFrameRendered = false
 
     init {
-        if (!audio) createVideo(VideoDecoder.Auto)
+        if (!audio) createVideo(decoder)
         controllerFuture?.addListener({
             if (closed) return@addListener
             try {
@@ -284,14 +308,30 @@ internal class NowPlaying(
                 failure = "无法连接音频播放服务。"
             }
         }, ContextCompat.getMainExecutor(app))
+        if (!audio && previousVideo == null) scope.launch { loadQueue() }
         sourceJob = scope.launch {
+            val savedPosition = async { if (previousVideo == null) readResumePosition(initial) else initial.position }
+            if (audio) {
+                refreshAudioDetails()
+                while (player == null && phase != PlayerPhase.Failed) delay(50)
+                val current = player ?: return@launch
+                if (current.currentMediaItem?.mediaId == "native:${entry.id}" && current.playbackState != Player.STATE_IDLE) {
+                    loadQueue()
+                    sync()
+                    onPlaybackStateChanged(current.playbackState)
+                } else {
+                    loadQueue()
+                    loadOriginal(savedPosition.await())
+                }
+                return@launch
+            }
             val detail = runCatching { withContext(Dispatchers.IO) { api.json(mediaPath) } }
             if (detail.isFailure) {
                 fail(detail.exceptionOrNull()!!)
                 return@launch
             }
             val item = detail.getOrThrow()
-            if (audio) audioSpecs = audioSpecification(item)
+            if (entry.format.isBlank()) entry = entry.copy(format = item.text("format"))
             originalSize = item.optLong("sizeBytes")
             val metadata = item.optJSONObject("metadata")
             if (metadata != null) {
@@ -305,19 +345,18 @@ internal class NowPlaying(
                         track.optBoolean("defaultTrack"))
                 }
                 audioIndex = (audioTracks.firstOrNull { it.isDefault } ?: audioTracks.firstOrNull())?.index
-                if (!audio) captionTracks = metadata.optJSONArray("subtitleTracks").objects()
+                captionTracks = metadata.optJSONArray("subtitleTracks").objects()
                     .mapIndexedNotNull { i, track -> track.nullableLong("streamIndex")?.let {
                         CaptionTrack(it.toString(), trackLabel(track, "字幕", i))
                     } }
             }
-            if (audio) {
-                scope.launch { readAudioCaptions() }
-                while (player == null && phase != PlayerPhase.Failed) delay(50)
-                if (player?.currentMediaItem?.mediaId == "native:${entry.id}" && player?.playbackState != Player.STATE_IDLE) {
-                    sync()
-                    onPlaybackStateChanged(player!!.playbackState)
-                } else if (player != null) loadOriginal(entry.position)
-            } else loadOriginal(entry.position)
+            val startQuality = quality
+            val start = savedPosition.await()
+            if (startQuality == Quality.Original) loadOriginal(start)
+            else {
+                sourceJob = null
+                switchSource(startQuality, start)
+            }
         }
         scope.launch {
             var elapsed = 0
@@ -336,6 +375,112 @@ internal class NowPlaying(
     private fun attachPlayer(newPlayer: Player) {
         player = newPlayer
         newPlayer.addListener(this)
+    }
+
+    private suspend fun readResumePosition(item: LibraryEntry): Long {
+        return try {
+            val state = withContext(Dispatchers.IO) { api.json("/api/me/media/${item.id}") }
+            if (state.optBoolean("watched")) 0 else state.optLong("positionMs", item.position)
+        } catch (error: Exception) {
+            if (error is CancellationException) throw error
+            if (error is ApiFailure && error.status == 401) onRevoked()
+            item.position
+        }
+    }
+
+    private suspend fun loadQueue() {
+        val current = entry
+        try {
+            val rows = withContext(Dispatchers.IO) {
+                JSONArray(api.request("/api/media/${current.id}/queue")).objects()
+            }
+            val items = rows.map { row ->
+                val id = row.getString("id")
+                if (id == current.id) current else LibraryEntry(id, row.getString("title"),
+                    current.kind, "", false, 0, 0, true)
+            }
+            if (items.any { it.id == entry.id }) queue = items
+        } catch (error: Exception) {
+            if (error is CancellationException) throw error
+            if (error is ApiFailure && error.status == 401) onRevoked()
+        }
+    }
+
+    fun playFromQueue(target: LibraryEntry) {
+        cancelAutoNext()
+        if (target.id == entry.id) return
+        if (!audio) {
+            onVideoChange(this, target)
+            return
+        }
+        val current = player ?: return
+        val index = (0 until current.mediaItemCount).firstOrNull {
+            current.getMediaItemAt(it).mediaId == "native:${target.id}"
+        } ?: return
+        current.seekTo(index, 0)
+        current.play()
+    }
+
+    fun changeVideoAutoNext(enabled: Boolean) {
+        videoAutoNext = enabled
+        playbackPreferences.edit { putBoolean("video-auto-next", enabled) }
+        if (!enabled) cancelAutoNext()
+    }
+
+    fun cancelAutoNext() {
+        nextJob?.cancel()
+        nextJob = null
+        nextCountdown = null
+    }
+
+    private fun scheduleNextVideo() {
+        val upcoming = nextEntry ?: return
+        cancelAutoNext()
+        nextJob = scope.launch {
+            for (seconds in 8 downTo 1) {
+                nextCountdown = seconds
+                delay(1000)
+            }
+            nextCountdown = null
+            onVideoChange(this@NowPlaying, upcoming)
+        }
+    }
+
+    private fun refreshAudioDetails() {
+        audioDetailsJob?.cancel()
+        selectCaption(null)
+        captionTracks = emptyList()
+        captionCatalogLoading = true
+        audioSpecs = entry.format.uppercase()
+        val path = mediaPath
+        audioDetailsJob = scope.launch {
+            launch {
+                try {
+                    val detail = withContext(Dispatchers.IO) { api.json(path) }
+                    audioSpecs = audioSpecification(detail)
+                } catch (error: Exception) {
+                    if (error is CancellationException) throw error
+                    if (error is ApiFailure && error.status == 401) onRevoked()
+                }
+            }
+            readAudioCaptions()
+        }
+    }
+
+    override fun onMediaItemTransition(item: MediaItem?, reason: Int) {
+        if (!audio) return
+        val id = item?.mediaId?.takeIf { it.startsWith("native:") }?.removePrefix("native:") ?: return
+        if (id == entry.id) return
+        entry = queue.firstOrNull { it.id == id } ?: entry.copy(id = id,
+            title = item.mediaMetadata.title?.toString().orEmpty(), format = "", position = 0, duration = 0)
+        originDuration = 0
+        position = 0
+        buffered = 0
+        duration = 0
+        started = false
+        failure = ""
+        refreshAudioDetails()
+        sync()
     }
 
     fun originalPlaybackIntent(context: Context) = if (canOpenOriginal)
@@ -426,13 +571,23 @@ internal class NowPlaying(
         activeDecoder = null
         decoderName = ""
         phase = PlayerPhase.Loading
-        val item = MediaItem.Builder().setUri(url).setMediaId("native:${entry.id}")
-            .setMediaMetadata(MediaMetadata.Builder().setTitle(entry.title).build())
-        if (hls) item.setMimeType(androidx.media3.common.MimeTypes.APPLICATION_M3U8)
-        target.setMediaItem(item.build(), at.coerceAtLeast(0))
+        if (audio && queueIndex >= 0) {
+            target.setMediaItems(queue.map { item ->
+                mediaItem(item, api.url("/api/media/${item.id}/stream").toString(), false)
+            }, queueIndex, at.coerceAtLeast(0))
+        } else {
+            target.setMediaItem(mediaItem(entry, url, hls), at.coerceAtLeast(0))
+        }
         target.setPlaybackSpeed(rate)
         target.playWhenReady = desired
         target.prepare()
+    }
+
+    private fun mediaItem(item: LibraryEntry, url: String, hls: Boolean): MediaItem {
+        val builder = MediaItem.Builder().setUri(url).setMediaId("native:${item.id}")
+            .setMediaMetadata(MediaMetadata.Builder().setTitle(item.title).build())
+        if (hls) builder.setMimeType(androidx.media3.common.MimeTypes.APPLICATION_M3U8)
+        return builder.build()
     }
 
     fun selectQuality(target: Quality) {
@@ -441,6 +596,7 @@ internal class NowPlaying(
     }
 
     private fun switchSource(target: Quality, at: Long) {
+        cancelAutoNext()
         val previous = compatibleId
         compatibleId = null
         compatibleContinues = false
@@ -539,6 +695,7 @@ internal class NowPlaying(
     }
 
     private suspend fun readAudioCaptions() {
+        val owner = entry.id
         captionCatalogLoading = true
         captionCatalogError = ""
         try {
@@ -553,7 +710,7 @@ internal class NowPlaying(
             if (error is ApiFailure && error.status == 401) onRevoked()
             captionCatalogError = "暂时无法读取字幕列表"
         } finally {
-            captionCatalogLoading = false
+            if (entry.id == owner) captionCatalogLoading = false
         }
     }
 
@@ -645,6 +802,7 @@ internal class NowPlaying(
     }
 
     fun toggle() {
+        cancelAutoNext()
         if (phase in setOf(PlayerPhase.Offline, PlayerPhase.Failed)) {
             retry()
             return
@@ -669,6 +827,7 @@ internal class NowPlaying(
     }
 
     fun seek(at: Long) {
+        cancelAutoNext()
         val target = safePosition(at)
         val current = player ?: return
         if (!audio && (phase == PlayerPhase.Encoding || compatibleId != null && target !in base..buffered)) {
@@ -789,8 +948,11 @@ internal class NowPlaying(
                 switchSource(quality, position)
                 return
             }
+            val autoAdvance = !audio && started && desired && videoAutoNext
+            compatibleContinues = false
             desired = false
             record(true)
+            if (autoAdvance) scheduleNextVideo()
         }
     }
 
@@ -880,6 +1042,7 @@ internal class NowPlaying(
     override fun close() {
         if (closed) return
         closed = true
+        cancelAutoNext()
         if (!audio) {
             record()
             writer?.close()

@@ -56,6 +56,7 @@ internal fun PlayerScreen(
     var activity by remember { mutableIntStateOf(0) }
     var settings by rememberSaveable { mutableStateOf(false) }
     var subtitles by rememberSaveable { mutableStateOf(false) }
+    var queueOpen by rememberSaveable { mutableStateOf(false) }
     var gesture by remember { mutableStateOf<GestureFeedback?>(null) }
     var locked by rememberSaveable { mutableStateOf(false) }
     var fill by rememberSaveable { mutableStateOf(false) }
@@ -85,7 +86,7 @@ internal fun PlayerScreen(
     }
     if (now.audio) {
         AudioPlayerScreen(now, close, pip, desktopLyrics, toggleDesktopLyrics, stopAudio,
-            { settings = true }, { subtitles = true })
+            { settings = true }, { subtitles = true }, { queueOpen = true })
     } else {
         BoxWithConstraints(Modifier.fillMaxSize().background(Color.Black)) {
             AndroidView(factory = { ctx -> PlayerView(ctx).apply {
@@ -127,7 +128,13 @@ internal fun PlayerScreen(
                     Row(Modifier.padding(horizontal = 6.dp, vertical = 4.dp),
                         horizontalArrangement = Arrangement.spacedBy(7.dp), verticalAlignment = Alignment.CenterVertically) {
                         IconControl(ControlIcons.Back, "后退 15 秒", { now.seek(now.position - 15_000); activity++ }, tint = Color.White)
+                        now.previousEntry?.let { previous ->
+                            IconControl(ControlIcons.Previous, "上一个视频", { now.playFromQueue(previous) }, tint = Color.White)
+                        }
                         PlaybackButton(now, primary = true) { activity++ }
+                        now.nextEntry?.let { next ->
+                            IconControl(ControlIcons.Next, "下一个视频", { now.playFromQueue(next) }, tint = Color.White)
+                        }
                         IconControl(ControlIcons.Forward, "前进 15 秒", { now.seek(now.position + 15_000); activity++ }, tint = Color.White)
                     }
                 }
@@ -140,6 +147,7 @@ internal fun PlayerScreen(
                     IconButton(close) { Icon(Icons.AutoMirrored.Filled.ArrowBack, "返回媒体库", tint = Color.White) }
                     Text(now.entry.title, Modifier.weight(1f).padding(horizontal = 8.dp),
                         color = Color.White, maxLines = 1, overflow = TextOverflow.Ellipsis, fontWeight = FontWeight.Medium)
+                    if (now.queue.size > 1) IconControl(ControlIcons.Queue, "播放队列", { queueOpen = true }, tint = Color.White)
                     Text(listOfNotNull(now.quality.label, now.activeDecoder?.label).joinToString(" · "),
                         color = Amber, style = MaterialTheme.typography.labelMedium,
                         modifier = Modifier.clickable { settings = true }.padding(10.dp))
@@ -169,10 +177,40 @@ internal fun PlayerScreen(
                     IconControl(ControlIcons.Unlock, "解锁播放手势", { locked = false; controls = true; activity++ }, tint = Amber)
                 }
             }
+            val upcoming = now.nextEntry
+            val seconds = now.nextCountdown
+            if (upcoming != null && seconds != null) {
+                Surface(Modifier.align(Alignment.Center).safeDrawingPadding().padding(20.dp).widthIn(max = 380.dp),
+                    color = SurfaceRaised, shape = RoundedCornerShape(16.dp)) {
+                    Column(Modifier.padding(18.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                        Text("${seconds} 秒后播放", style = MaterialTheme.typography.labelLarge, color = Amber)
+                        Text(upcoming.title, style = MaterialTheme.typography.titleMedium,
+                            maxLines = 2, overflow = TextOverflow.Ellipsis)
+                        Row(Modifier.align(Alignment.End), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                            TextButton(now::cancelAutoNext) { Text("取消") }
+                            Button({ now.playFromQueue(upcoming) }) { Text("立即播放") }
+                        }
+                    }
+                }
+            }
         }
     }
     if (settings) ModalBottomSheet(onDismissRequest = { settings = false }, containerColor = SurfaceRaised) {
         PlaybackSettings(now, orientation, changeOrientation, { settings = false; openOriginal() }) { settings = false }
+    }
+    if (queueOpen) ModalBottomSheet(onDismissRequest = { queueOpen = false }, containerColor = SurfaceRaised) {
+        Column(Modifier.fillMaxWidth().heightIn(max = 480.dp).padding(horizontal = 20.dp)) {
+            Text("播放队列", style = MaterialTheme.typography.headlineSmall, modifier = Modifier.padding(bottom = 8.dp))
+            if (!now.audio) VideoAutoNextRow(now)
+            LazyColumn(contentPadding = PaddingValues(bottom = 24.dp)) {
+                itemsIndexed(now.queue, key = { _, item -> item.id }) { _, item ->
+                    TrackRow(item.title, item.id == now.entry.id) {
+                        queueOpen = false
+                        now.playFromQueue(item)
+                    }
+                }
+            }
+        }
     }
     if (subtitles) ModalBottomSheet(onDismissRequest = { subtitles = false }, containerColor = SurfaceRaised) {
         Column(Modifier.fillMaxWidth().heightIn(max = 460.dp).padding(horizontal = 24.dp)) {
@@ -238,6 +276,7 @@ private fun PlaybackSettings(now: NowPlaying, orientation: VideoOrientation,
                 modifier = Modifier.padding(bottom = 8.dp))
         }
         if (!now.audio) {
+            item { VideoAutoNextRow(now) }
             if (now.canOpenOriginal) item { OriginalPlaybackButton(openOriginal) }
             item {
                 Text("方向", color = Muted)
@@ -285,6 +324,15 @@ private fun PlaybackSettings(now: NowPlaying, orientation: VideoOrientation,
                     style = MaterialTheme.typography.bodySmall, color = Muted, modifier = Modifier.padding(top = 4.dp))
             }
         }
+    }
+}
+
+@Composable
+private fun VideoAutoNextRow(now: NowPlaying) {
+    Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+        Text("自动连播", Modifier.weight(1f), style = MaterialTheme.typography.bodyLarge)
+        Switch(now.videoAutoNext, now::changeVideoAutoNext,
+            modifier = Modifier.semantics { contentDescription = "自动连播" })
     }
 }
 

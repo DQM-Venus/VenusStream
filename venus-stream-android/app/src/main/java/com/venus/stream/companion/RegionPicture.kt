@@ -197,7 +197,7 @@ private fun RegionImage.visibleTiles(
 @Composable
 internal fun RegionPicture(image: RegionImage, original: Boolean, zoom: Float, pan: Offset,
                            active: Boolean, visibleY: (() -> IntRange?)?, cache: RegionTileCache,
-                           contrast: ColorFilter?, sharpened: Modifier, onRetry: () -> Unit) {
+                           contrast: ColorFilter?, onRetry: () -> Unit) {
     var viewport by remember { mutableStateOf(IntSize.Zero) }
     var tiles by remember(image) { mutableStateOf<Map<RegionTile, Bitmap>>(emptyMap()) }
     var failed by remember(image) { mutableStateOf(false) }
@@ -249,7 +249,7 @@ internal fun RegionPicture(image: RegionImage, original: Boolean, zoom: Float, p
     val paint = remember { Paint(Paint.FILTER_BITMAP_FLAG) }
     val destination = remember { RectF() }
     Box(Modifier.fillMaxSize().onSizeChanged { viewport = it }, contentAlignment = Alignment.Center) {
-        Canvas(Modifier.fillMaxSize().then(sharpened)) {
+        Canvas(Modifier.fillMaxSize()) {
             paint.colorFilter = contrast
             val (factor, left, top) = image.transform(viewport, zoom, pan)
             if (factor <= 0f) return@Canvas

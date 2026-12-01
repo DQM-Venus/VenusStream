@@ -3,6 +3,7 @@ package com.venus.stream.companion
 import android.app.Application
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
+import android.net.Uri
 import android.os.Build
 import android.util.LruCache
 import androidx.compose.runtime.getValue
@@ -10,6 +11,7 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
+import androidx.core.content.edit
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -84,6 +86,20 @@ internal class LibraryModel(app: Application) : AndroidViewModel(app) {
         private set
     var selected by mutableStateOf<LibraryEntry?>(null)
         private set
+    var actionsFor by mutableStateOf<LibraryEntry?>(null)
+    var selection by mutableStateOf<Map<String, LibraryEntry>>(emptyMap())
+        private set
+    var downloadsOpen by mutableStateOf(false)
+    var downloadSelection = emptyList<LibraryEntry>()
+    val downloads = DownloadQueue.get(app)
+    private val downloadPreferences = app.getSharedPreferences("venus-downloads", Application.MODE_PRIVATE)
+    var downloadLocation by mutableStateOf(downloadPreferences.getString("destination", null)?.let(Uri::parse))
+        private set
+
+    fun rememberDownloadLocation(folder: Uri) {
+        downloadPreferences.edit { putString("destination", folder.toString()) }
+        downloadLocation = folder
+    }
     var player by mutableStateOf<NowPlaying?>(null)
         private set
     var showPlayer by mutableStateOf(false)
@@ -154,6 +170,9 @@ internal class LibraryModel(app: Application) : AndroidViewModel(app) {
     }
 
     private fun bind(replacement: DeviceApi) {
+        api?.binding?.fingerprint?.takeIf { it != replacement.binding.fingerprint }?.let(downloads::pauseAll)
+        actionsFor = null
+        downloadSelection = emptyList()
         loadingJob?.cancel()
         closePlayer(stopAudio = true)
         OriginalVideoProvider.revokeShares(getApplication())
@@ -164,6 +183,7 @@ internal class LibraryModel(app: Application) : AndroidViewModel(app) {
     }
 
     fun forget(message: String = "") {
+        api?.binding?.fingerprint?.let(downloads::pauseAll)
         loadingJob?.cancel()
         selectionJob?.cancel()
         closePlayer(stopAudio = true)
@@ -175,6 +195,9 @@ internal class LibraryModel(app: Application) : AndroidViewModel(app) {
         error = message
         loading = false
         selected = null
+        actionsFor = null
+        selection = emptyMap()
+        downloadSelection = emptyList()
         reader = null
         reading = emptyList()
     }
@@ -185,6 +208,7 @@ internal class LibraryModel(app: Application) : AndroidViewModel(app) {
         section = target
         if (target == Section.Home || target == Section.Folders) folder = Folder("root", "文件夹")
         selected = null
+        selection = emptyMap()
         search = ""
         notice = ""
         load()
@@ -194,6 +218,7 @@ internal class LibraryModel(app: Application) : AndroidViewModel(app) {
         if (section != Section.Favorites || category == favoriteCategory) return
         favoriteCategory = category
         selected = null
+        selection = emptyMap()
         selectionJob?.cancel()
         load()
     }
@@ -202,6 +227,7 @@ internal class LibraryModel(app: Application) : AndroidViewModel(app) {
         section = Section.Folders
         folder = target
         selected = null
+        selection = emptyMap()
         search = ""
         load()
     }
@@ -210,6 +236,7 @@ internal class LibraryModel(app: Application) : AndroidViewModel(app) {
         section = Section.Folders
         search = query.trim()
         selected = null
+        selection = emptyMap()
         load()
     }
 
@@ -309,6 +336,33 @@ internal class LibraryModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
+    fun open(entry: LibraryEntry, startPlayback: (LibraryEntry) -> Unit) {
+        if (selection.isNotEmpty()) {
+            toggleSelection(entry)
+        } else if (entry.available && entry.kind in setOf("video", "audio")) {
+            startPlayback(entry)
+        } else {
+            select(entry)
+        }
+    }
+
+    fun toggleSelection(entry: LibraryEntry) {
+        if (!entry.available || entry.kind == "folder") return
+        selection = if (entry.id in selection) selection - entry.id else selection + (entry.id to entry)
+    }
+
+    fun hold(entry: LibraryEntry) {
+        if (selection.isEmpty()) actionsFor = entry else toggleSelection(entry)
+    }
+
+    fun selectLoaded() {
+        selection = selection + entries.filter { it.available && it.kind != "folder" }.associateBy { it.id }
+    }
+
+    fun clearSelection() {
+        selection = emptyMap()
+    }
+
     fun select(entry: LibraryEntry) {
         if (entry.kind == "folder") {
             openFolder(Folder(entry.id, entry.title))
@@ -318,6 +372,10 @@ internal class LibraryModel(app: Application) : AndroidViewModel(app) {
             if (entry.available) reader = entry
             return
         }
+        details(entry)
+    }
+
+    fun details(entry: LibraryEntry) {
         selected = entry
         selectionJob?.cancel()
         val active = api ?: return
@@ -336,17 +394,17 @@ internal class LibraryModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
-    fun favorite(entry: LibraryEntry) {
+    fun favorite(entry: LibraryEntry, enabled: Boolean = !entry.favorite) {
         val active = api ?: return
         if (entry.id in changingFavorites) return
         changingFavorites += entry.id
         viewModelScope.launch {
             try {
                 withContext(Dispatchers.IO) {
-                    active.request("/api/me/favorites/${entry.id}", if (entry.favorite) "DELETE" else "PUT", null)
+                    active.request("/api/me/favorites/${entry.id}", if (enabled) "PUT" else "DELETE", null)
                 }
                 if (api !== active) return@launch
-                val replacement = entry.copy(favorite = !entry.favorite)
+                val replacement = entry.copy(favorite = enabled)
                 if (reader?.id == entry.id) reader = replacement
                 selected = selected?.let { if (it.id == entry.id) replacement else it }
                 entries = entries.map { if (it.id == entry.id) it.copy(favorite = replacement.favorite) else it }
@@ -369,25 +427,42 @@ internal class LibraryModel(app: Application) : AndroidViewModel(app) {
         val active = api ?: return
         if (player?.entry?.id != entry.id) {
             closePlayer(stopAudio = true)
-            player = NowPlaying(getApplication(), active, entry) { forget("此设备已解除绑定，请重新扫码。") }
+            startPlayer(active, entry)
         }
         showPlayer = true
+    }
+
+    private fun startPlayer(active: DeviceApi, entry: LibraryEntry, previous: NowPlaying? = null) {
+        player = NowPlaying(getApplication(), active, entry,
+            onRevoked = { forget("此设备已解除绑定，请重新扫码。") },
+            onVideoChange = { from, target ->
+                if (player === from && showPlayer && api === active) {
+                    rememberVideo(from)
+                    from.close()
+                    startPlayer(active, target, from)
+                }
+            }, previousVideo = previous)
     }
 
     fun hidePlayer() {
         showPlayer = false
         player?.takeUnless { it.audio }?.let {
-            val updated = it.entry.copy(
-                position = if (it.player?.playbackState == androidx.media3.common.Player.STATE_ENDED) 0 else it.position,
-                duration = it.duration
-            )
+            rememberVideo(it)
             closePlayer(stopAudio = false)
-            selectionJob?.cancel()
-            selected = updated
-            entries = entries.map { entry -> if (entry.id == updated.id) updated else entry }
-            continuing = (listOf(updated) + continuing.filter { entry -> entry.id != updated.id })
-                .filter { entry -> entry.position > 0 }.take(16)
         }
+    }
+
+    private fun rememberVideo(now: NowPlaying) {
+        val id = now.entry.id
+        val known = selected?.takeIf { it.id == id } ?: entries.firstOrNull { it.id == id } ?:
+            continuing.firstOrNull { it.id == id } ?: now.entry
+        val position = if (now.ended) 0 else now.position
+        val updated = known.copy(position = position, duration = now.duration)
+        selectionJob?.cancel()
+        if (selected?.id == id) selected = updated
+        entries = entries.map { if (it.id == id) it.copy(position = position, duration = now.duration) else it }
+        continuing = (listOf(updated) + continuing.filter { it.id != id })
+            .filter { it.position > 0 }.take(16)
     }
 
     fun stopAudio() {
@@ -406,6 +481,8 @@ internal class LibraryModel(app: Application) : AndroidViewModel(app) {
     }
 
     fun back(): Boolean {
+        if (downloadsOpen) { downloadsOpen = false; return true }
+        if (selection.isNotEmpty()) { clearSelection(); return true }
         if (reader != null) { closeReader(); return true }
         if (showPlayer) { hidePlayer(); return true }
         if (selected != null) {

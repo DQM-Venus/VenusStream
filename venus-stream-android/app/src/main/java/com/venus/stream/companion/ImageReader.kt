@@ -120,11 +120,8 @@ internal fun ImageReader(book: ReadManifest, pages: List<ReadEntry>, initial: St
     BoxWithConstraints(Modifier.fillMaxSize().background(Color(0xFF0C0F14))) {
         val wide = maxWidth >= 600.dp && maxWidth > maxHeight
         val spread = mode == PageMode.Double && wide
-        val sharpenUnavailable = when {
-            long || spread -> "仅单页可用"
-            Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU -> "需要 Android 13 或更高版本"
-            else -> null
-        }
+        val sharpenUnavailable = if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU)
+            "需要 Android 13 或更高版本" else null
         val sharpen = if (enhanced && sharpenUnavailable == null) enhancement.sharpen else 0
         val sharpened = comicSharpen(sharpen)
         val viewport = IntSize(constraints.maxWidth, constraints.maxHeight)
@@ -242,7 +239,7 @@ internal fun ImageReader(book: ReadManifest, pages: List<ReadEntry>, initial: St
                         else list.firstVisibleItemIndex
                     }.collect { current = it.coerceIn(pages.indices) }
                 }
-                LazyColumn(state = list, modifier = Modifier.fillMaxSize(),
+                LazyColumn(state = list, modifier = Modifier.fillMaxSize().then(sharpened),
                     horizontalAlignment = Alignment.CenterHorizontally) {
                     itemsIndexed(pages, key = { _, page -> page.id }) { index, page ->
                         val onScreen by remember(list, index) {
@@ -270,7 +267,7 @@ internal fun ImageReader(book: ReadManifest, pages: List<ReadEntry>, initial: St
                         zoomed = false
                     }
                 }
-                HorizontalPager(state = pager, modifier = Modifier.fillMaxSize(), reverseLayout = rtl,
+                HorizontalPager(state = pager, modifier = Modifier.fillMaxSize().then(sharpened), reverseLayout = rtl,
                     userScrollEnabled = !zoomed) { page ->
                     val rowPages = groupPages(page)
                     val visiblePages = if (rtl) rowPages.asReversed() else rowPages
@@ -282,7 +279,6 @@ internal fun ImageReader(book: ReadManifest, pages: List<ReadEntry>, initial: St
                                 playing = active && page == pager.currentPage,
                                 decodeVisible = page == pager.currentPage,
                                 contrast = contrastFilter,
-                                sharpened = if (page == pager.currentPage) sharpened else Modifier,
                                 zoomCommand = zoomCommand.takeIf { active && item.id == pages.getOrNull(current)?.id },
                                 onZoom = { if (page == pager.currentPage) zoomed = it },
                                 onTap = { edge ->

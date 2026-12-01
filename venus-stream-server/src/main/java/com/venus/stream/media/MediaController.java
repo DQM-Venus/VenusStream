@@ -146,6 +146,17 @@ class MediaController {
     record Neighbors(FolderIndex.Crumb folder, MediaIndex.AudioReference previous, MediaIndex.AudioReference next) {
     }
 
+    /** 供播放器一次取得同目录、同类型的自然排序队列。 */
+    @GetMapping("/media/{id}/queue")
+    ResponseEntity<List<MediaIndex.AudioReference>> queue(@PathVariable String id) {
+        var item = index.find(id).filter(media -> "video".equals(media.kind()) || "audio".equals(media.kind()))
+                .orElseThrow(MediaController::notFound);
+        String parent = FolderIndex.parentOf(index.findPath(id).orElseThrow(MediaController::notFound));
+        var siblings = index.inFolder(parent, "audio".equals(item.kind()));
+        if (siblings.stream().noneMatch(media -> media.id().equals(id))) throw notFound();
+        return ResponseEntity.ok().cacheControl(CacheControl.noStore()).body(siblings);
+    }
+
     /**
      * 按分窗返回视频内嵌字幕的时间轴，供播放器边下边显，避免一次性加载整轨字幕。
      * HTTP：GET /api/media/{id}/video-subtitles/{stream}，成功返回 200；noStore 防止字幕被代理缓存。
@@ -278,6 +289,13 @@ class MediaController {
         if (download) {
             headers.setContentDisposition(ContentDisposition.attachment()
                     .filename(file.path().getFileName().toString(), StandardCharsets.UTF_8).build());
+            try {
+                var modified = java.nio.file.Files.getLastModifiedTime(file.path());
+                headers.setETag("\"" + id + "-" + file.size() + "-" +
+                        modified.to(java.util.concurrent.TimeUnit.NANOSECONDS) + "\"");
+            } catch (java.io.IOException exception) {
+                throw notFound();
+            }
         }
         // HEAD 只回状态与头（含 Content-Length），不打开也不传输文件体，供播放器探测长度与是否支持 Range。
         if (request.getMethod().equals("HEAD")) {

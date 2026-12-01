@@ -342,6 +342,10 @@ class MediaApiTests {
         var download = request("GET", api + "/download", "bytes=1-2");
         assertThat(download.statusCode()).isEqualTo(206);
         assertThat(header(download, "Content-Disposition")).contains("attachment", "filename*=");
+        var downloadHead = request("HEAD", api + "/download", null);
+        assertThat(downloadHead.statusCode()).isEqualTo(200);
+        assertThat(header(downloadHead, "ETag")).isNotBlank().isEqualTo(header(download, "ETag"));
+        assertThat(header(download, "Content-Range")).isEqualTo("bytes 1-2/6");
         assertThat(new String(download.body(), StandardCharsets.UTF_8)).isEqualTo("BC");
 
         var anonymous = HttpClient.newHttpClient();
@@ -404,6 +408,11 @@ class MediaApiTests {
                     assertThat(context.path("nextId").asString()).isEqualTo(list.path(i + 1).path("id").asString());
                 }
                 if (i == 0) {
+                    JsonNode queue = read(request("GET", path + "/queue", null));
+                    assertThat(queue.size()).isEqualTo(extensions.size());
+                    for (int track = 0; track < list.size(); track++) {
+                        assertThat(queue.path(track).path("id").asString()).isEqualTo(list.path(track).path("id").asString());
+                    }
                     String track = context.path("captions").path(0).path("id").asString();
                     assertThat(read(request("GET", path + "/captions/" + track, null))
                             .path(0).path("text").asString()).isEqualTo("验收字幕");

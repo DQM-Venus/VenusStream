@@ -97,7 +97,7 @@ internal const val MAX_LONG_PAGE_HEIGHT = 200_000
 @Composable
 internal fun ReaderPicture(book: ReadManifest, page: ReadEntry, data: ReaderData, original: Boolean,
                            modifier: Modifier, long: Boolean = false, playing: Boolean,
-                           decodeVisible: Boolean = playing, contrast: ColorFilter? = null, sharpened: Modifier = Modifier,
+                           decodeVisible: Boolean = playing, contrast: ColorFilter? = null,
                            visibleY: (() -> IntRange?)? = null,
                            zoomCommand: Pair<Int, ReaderZoom>? = null, onZoom: (Boolean) -> Unit = {},
                            onTap: (Int) -> Unit) {
@@ -195,7 +195,7 @@ internal fun ReaderPicture(book: ReadManifest, page: ReadEntry, data: ReaderData
                     val paint = remember { Paint(Paint.FILTER_BITMAP_FLAG) }
                     val destination = remember { RectF() }
                     val clip = remember { Rect() }
-                    Canvas(Modifier.fillMaxSize().then(sharpened)) {
+                    Canvas(Modifier.fillMaxSize()) {
                         paint.colorFilter = contrast
                         val factor = minOf(size.width / picture.width, size.height / picture.height) * scale
                         val left = (size.width - picture.width * factor) / 2 + pan.x
@@ -219,7 +219,7 @@ internal fun ReaderPicture(book: ReadManifest, page: ReadEntry, data: ReaderData
                 }
                 is ReaderImage.Animation -> AndroidView(
                     factory = ::ReaderAnimationView,
-                    modifier = Modifier.fillMaxSize().then(sharpened).then(if (scale <= 1.01f) Modifier else Modifier.graphicsLayer {
+                    modifier = Modifier.fillMaxSize().then(if (scale <= 1.01f) Modifier else Modifier.graphicsLayer {
                         scaleX = scale
                         scaleY = scale
                         translationX = pan.x
@@ -233,7 +233,7 @@ internal fun ReaderPicture(book: ReadManifest, page: ReadEntry, data: ReaderData
                 )
                 is RegionImage -> key(picture, retry) {
                     RegionPicture(picture, original, scale, pan, decodeVisible, visibleY, data.regionTiles,
-                        contrast, sharpened) { retry++ }
+                        contrast) { retry++ }
                 }
                 null -> if (error.isEmpty()) CircularProgressIndicator(Modifier.size(25.dp))
                     else ReaderError(error) { retry++ }
