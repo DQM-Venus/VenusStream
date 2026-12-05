@@ -1,6 +1,7 @@
 package com.venus.stream.companion
 
 import android.app.PictureInPictureParams
+import android.content.ActivityNotFoundException
 import android.content.Intent
 import android.content.pm.ActivityInfo
 import android.content.pm.PackageManager
@@ -258,8 +259,10 @@ class NativeActivity : ComponentActivity() {
         try {
             startActivity(Intent.createChooser(intent, "用本机播放器打开原片"))
             player.pause()
-        } catch (error: android.content.ActivityNotFoundException) {
+        } catch (_: ActivityNotFoundException) {
             android.widget.Toast.makeText(this, "没有可打开原片的播放器。", android.widget.Toast.LENGTH_LONG).show()
+        } catch (_: SecurityException) {
+            android.widget.Toast.makeText(this, "无法把原片交给所选播放器。", android.widget.Toast.LENGTH_LONG).show()
         }
     }
 

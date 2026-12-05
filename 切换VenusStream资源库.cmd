@@ -18,12 +18,20 @@ $ownsLock = $false
 try {
     try { $ownsLock = $lock.WaitOne(0) } catch [Threading.AbandonedMutexException] { $ownsLock = $true }
     if (!$ownsLock) { throw '另一个窗口正在选择资源库目录。' }
-    $previous = [Environment]::GetEnvironmentVariable('VENUS_MEDIA_ROOT', 'User')
-    if (!$previous) { $previous = $env:VENUS_MEDIA_ROOT }
-    $setting = [Environment]::GetEnvironmentVariable('VENUS_DATA_DIR', 'User')
-    if (!$setting) { $setting = $env:VENUS_DATA_DIR }
-    if (!$setting) { $setting = 'data' }
-    $data = [IO.Path]::GetFullPath($(if ([IO.Path]::IsPathRooted($setting)) { $setting } else { Join-Path $appData $setting }))
+    $portableSettings = Join-Path $project 'portable\settings.ps1'
+    if (Test-Path -LiteralPath $portableSettings -PathType Leaf) {
+        . ([scriptblock]::Create([IO.File]::ReadAllText($portableSettings, [Text.Encoding]::UTF8)))
+        $portable = Get-VenusPortableSettings $project
+        $previous = $portable.mediaRoot
+        $data = $portable.data
+    } else {
+        $previous = [Environment]::GetEnvironmentVariable('VENUS_MEDIA_ROOT', 'User')
+        if (!$previous) { $previous = $env:VENUS_MEDIA_ROOT }
+        $setting = [Environment]::GetEnvironmentVariable('VENUS_DATA_DIR', 'User')
+        if (!$setting) { $setting = $env:VENUS_DATA_DIR }
+        if (!$setting) { $setting = 'data' }
+        $data = [IO.Path]::GetFullPath($(if ([IO.Path]::IsPathRooted($setting)) { $setting } else { Join-Path $appData $setting }))
+    }
     $pendingFile = Join-Path $data 'pending-library-root.json'
 
     $selected = $env:VENUS_SELECTED_ROOT

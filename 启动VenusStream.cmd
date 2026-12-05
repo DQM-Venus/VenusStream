@@ -2,8 +2,10 @@
 setlocal EnableExtensions DisableDelayedExpansion
 chcp 65001 >nul
 set "VENUS_LAUNCH_SCRIPT=%~f0"
+set "VENUS_LAUNCH_MODE=%~1"
 powershell.exe -NoLogo -NoProfile -Command "$source = [IO.File]::ReadAllText($env:VENUS_LAUNCH_SCRIPT, [Text.Encoding]::UTF8); $parts = $source -split '\r?\n:VENUS_POWERSHELL\r?\n', 2; if ($parts.Count -ne 2) { exit 1 }; & ([scriptblock]::Create($parts[1]))"
 if errorlevel 1 (
+    if /I "%VENUS_LAUNCH_MODE%"=="--headless" exit /b 1
     echo.
     echo 请按任意键关闭窗口。
     pause >nul
@@ -12,17 +14,27 @@ if errorlevel 1 (
 exit /b 0
 :VENUS_POWERSHELL
 $ErrorActionPreference = 'Stop'
-$port = 8090
-$appPort = 8091
-$url = "http://127.0.0.1:$port/"
+$headless = $env:VENUS_LAUNCH_MODE -eq '--headless'
 $project = Split-Path -Parent $env:VENUS_LAUNCH_SCRIPT
-$jar = Join-Path $project 'venus-stream-server\target\venus-stream-server-0.2.0.jar'
+$portableSettings = Join-Path $project 'portable\settings.ps1'
+$portable = $null
+if (Test-Path -LiteralPath $portableSettings -PathType Leaf) {
+    try {
+        . ([scriptblock]::Create([IO.File]::ReadAllText($portableSettings, [Text.Encoding]::UTF8)))
+        $portable = Get-VenusPortableSettings $project
+    } catch { [Console]::Error.WriteLine($_.Exception.Message); exit 1 }
+}
+$port = if ($portable) { $portable.webPort } else { 8090 }
+$appPort = if ($portable) { $portable.appPort } else { 8091 }
+$url = "http://127.0.0.1:$port/"
+$jar = if ($portable) { $portable.jar } else { Join-Path $project 'venus-stream-server\target\venus-stream-server-0.2.0.jar' }
 $pendingJar = Join-Path (Split-Path -Parent $jar) 'venus-stream-server-0.2.0.next.jar'
-$appData = Join-Path $env:LOCALAPPDATA 'VenusStream'
+$appData = if ($portable) { $portable.data } else { Join-Path $env:LOCALAPPDATA 'VenusStream' }
 $log = Join-Path $appData 'venusstream-0.2.0.log'
 
 function Assert-VenusReleaseJar([string]$path) {
     if (-not (Test-Path -LiteralPath $path -PathType Leaf)) {
+        if ($portable) { throw '便携包缺少服务端文件，请从完整的 ZIP 重新解压。' }
         throw "找不到 VenusStream 发布包：$path"
     }
 
@@ -61,6 +73,13 @@ function Enable-PrivateLanFirewall([string]$program, [int]$listenPort) {
     if (!$program -or !$principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) { return }
 
     $ruleName = "VenusStream-Lan-$listenPort"
+    if ($portable) {
+        $hasher = [Security.Cryptography.SHA256]::Create()
+        try {
+            $digest = $hasher.ComputeHash([Text.Encoding]::UTF8.GetBytes($program.ToLowerInvariant()))
+            $ruleName += '-Portable-' + [BitConverter]::ToString($digest, 0, 8).Replace('-', '')
+        } finally { $hasher.Dispose() }
+    }
     try {
         $rule = Get-NetFirewallRule -Name $ruleName -ErrorAction SilentlyContinue
         if (!$rule) {
@@ -101,12 +120,16 @@ try {
     }
 
     # 重新读取当前 Windows 用户保存的设置，兼容早于配置启动的资源管理器。
-    foreach ($name in 'VENUS_MEDIA_ROOT', 'VENUS_DATA_DIR', 'VENUS_FFPROBE', 'VENUS_FFMPEG') {
-        $value = [Environment]::GetEnvironmentVariable($name, 'User')
-        if ($value) { [Environment]::SetEnvironmentVariable($name, $value, 'Process') }
+    if ($portable) {
+        $data = $portable.data
+    } else {
+        foreach ($name in 'VENUS_MEDIA_ROOT', 'VENUS_DATA_DIR', 'VENUS_FFPROBE', 'VENUS_FFMPEG') {
+            $value = [Environment]::GetEnvironmentVariable($name, 'User')
+            if ($value) { [Environment]::SetEnvironmentVariable($name, $value, 'Process') }
+        }
+        $setting = if ($env:VENUS_DATA_DIR) { $env:VENUS_DATA_DIR } else { 'data' }
+        $data = [IO.Path]::GetFullPath($(if ([IO.Path]::IsPathRooted($setting)) { $setting } else { Join-Path $appData $setting }))
     }
-    $setting = if ($env:VENUS_DATA_DIR) { $env:VENUS_DATA_DIR } else { 'data' }
-    $data = [IO.Path]::GetFullPath($(if ([IO.Path]::IsPathRooted($setting)) { $setting } else { Join-Path $appData $setting }))
     $pendingRoot = Join-Path $data 'pending-library-root.json'
     $change = $null
     if (Test-Path -LiteralPath $pendingRoot -PathType Leaf) {
@@ -128,14 +151,32 @@ try {
                 throw '当前服务端发布包版本较旧，请重新构建后再切换资源库。'
             }
         } finally { $zip.Dispose() }
-        $env:VENUS_MEDIA_ROOT = $change.root
+        if (-not $portable) { $env:VENUS_MEDIA_ROOT = $change.root }
     }
 
-    $webRetired = $env:VENUS_WEB_RETIRED -eq 'true' -or [Environment]::GetEnvironmentVariable('VENUS_WEB_RETIRED', 'User') -eq 'true'
+    $webRetired = !$portable -and ($env:VENUS_WEB_RETIRED -eq 'true' -or
+        [Environment]::GetEnvironmentVariable('VENUS_WEB_RETIRED', 'User') -eq 'true')
     $launched = $null
     if (-not $running) {
+        if ($portable -and (Get-NetTCPConnection -LocalPort $appPort -State Listen -ErrorAction SilentlyContinue)) {
+            throw "App 端口 $appPort 已被占用，请停止旧服务或更改便携设置。"
+        }
         $javaw = $null
-        if ($env:JAVA_HOME) {
+        if ($portable) {
+            foreach ($dependency in $portable.javaw, $portable.ffmpeg, $portable.ffprobe) {
+                if (!(Test-Path -LiteralPath $dependency -PathType Leaf)) {
+                    throw "便携包缺少运行文件，请完整解压后再试。缺少 $dependency"
+                }
+            }
+            $javaw = $portable.javaw
+            $media = if ($change) { $change.root } else { $portable.mediaRoot }
+            if (!(Test-Path -LiteralPath $media -PathType Container)) {
+                if ([IO.File]::Exists($portable.rootFile)) {
+                    throw '原资源库目录不可用。请接回硬盘或双击切换VenusStream资源库.cmd重新选择。'
+                }
+                [IO.Directory]::CreateDirectory($media) | Out-Null
+            }
+        } elseif ($env:JAVA_HOME) {
             $candidate = Join-Path $env:JAVA_HOME 'bin\javaw.exe'
             if (Test-Path -LiteralPath $candidate -PathType Leaf) { $javaw = $candidate }
         }
@@ -153,6 +194,12 @@ try {
         $arguments = @('-jar', ('"' + $jar + '"'), "--server.address=$address", "--server.port=$port",
             '--server.ssl.enabled=false', '--venus.lan-http=true', "--venus.app-https-port=$appPort",
             "--venus.web-retired=$($webRetired.ToString().ToLowerInvariant())", ('"--logging.file.name=' + $log + '"'))
+        if ($portable) {
+            $arguments += @(('"--venus.media-root=' + $media.Replace('\', '/') + '"'),
+                ('"--venus.data-dir=' + $data.Replace('\', '/') + '"'),
+                ('"--venus.ffmpeg=' + $portable.ffmpeg.Replace('\', '/') + '"'),
+                ('"--venus.ffprobe=' + $portable.ffprobe.Replace('\', '/') + '"'))
+        }
         if ($change) {
             $arguments += @($requestArgument, "--venus.library-change-clear-records=$($change.clearRecords.ToString().ToLowerInvariant())")
             if ($change.previous) {
@@ -201,17 +248,20 @@ try {
         [IO.File]::Exists($pendingRoot)) {
         $currentChange = [IO.File]::ReadAllText($pendingRoot, [Text.Encoding]::UTF8) | ConvertFrom-Json
         if ($currentChange.id -eq $change.id) {
-            [Environment]::SetEnvironmentVariable('VENUS_MEDIA_ROOT', $change.root, 'User')
+            if ($portable) { Write-VenusPortableMediaRoot $portable $change.root }
+            else { [Environment]::SetEnvironmentVariable('VENUS_MEDIA_ROOT', $change.root, 'User') }
             [IO.File]::Delete($pendingRoot)
             Write-Host "资源库已切换到 $($change.root)，正在重新扫描。"
         }
     }
 
-    Enable-PrivateLanFirewall $running.ExecutablePath $appPort
-    if (-not $webRetired) {
-        Enable-PrivateLanFirewall $running.ExecutablePath $port
-        Show-LanAddresses
-        Start-Process -FilePath $url
+    if (-not $headless) {
+        Enable-PrivateLanFirewall $running.ExecutablePath $appPort
+        if (-not $webRetired) {
+            Enable-PrivateLanFirewall $running.ExecutablePath $port
+            Show-LanAddresses
+            Start-Process -FilePath $url
+        }
     }
     exit 0
 } catch {

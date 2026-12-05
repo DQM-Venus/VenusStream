@@ -1,5 +1,6 @@
 package com.venus.stream.companion
 
+import android.hardware.display.DisplayManager
 import android.view.WindowManager
 import androidx.activity.compose.LocalActivity
 import androidx.compose.animation.AnimatedVisibility
@@ -42,6 +43,7 @@ import androidx.compose.ui.viewinterop.AndroidView
 import androidx.media3.ui.PlayerView
 import androidx.media3.ui.AspectRatioFrameLayout
 import kotlinx.coroutines.delay
+import org.videolan.libvlc.util.VLCVideoLayout
 
 @OptIn(ExperimentalMaterial3Api::class)
 @androidx.annotation.OptIn(androidx.media3.common.util.UnstableApi::class)
@@ -55,6 +57,7 @@ internal fun PlayerScreen(
     var controls by rememberSaveable { mutableStateOf(true) }
     var activity by remember { mutableIntStateOf(0) }
     var settings by rememberSaveable { mutableStateOf(false) }
+    var showDiagnostics by rememberSaveable { mutableStateOf(false) }
     var subtitles by rememberSaveable { mutableStateOf(false) }
     var queueOpen by rememberSaveable { mutableStateOf(false) }
     var gesture by remember { mutableStateOf<GestureFeedback?>(null) }
@@ -65,6 +68,14 @@ internal fun PlayerScreen(
     val chrome = !locked && (controls || !now.playing)
     val line = if (now.audio) "" else now.captions.getOrNull(activeIndex(now.captions, now.position))?.text.orEmpty()
 
+    LaunchedEffect(host, now) {
+        val diagnostics = now.diagnostics ?: return@LaunchedEffect
+        val manager = host?.getSystemService(DisplayManager::class.java)
+        while (true) {
+            diagnostics.setDisplay(host?.window?.decorView?.display, manager, now.position)
+            delay(1_000)
+        }
+    }
     LaunchedEffect(controls, now.playing, activity, settings, subtitles, gesture?.active) {
         if (controls && now.playing && !settings && !subtitles && !now.audio && gesture?.active != true) {
             delay(3600)
@@ -89,13 +100,22 @@ internal fun PlayerScreen(
             { settings = true }, { subtitles = true }, { queueOpen = true })
     } else {
         BoxWithConstraints(Modifier.fillMaxSize().background(Color.Black)) {
-            AndroidView(factory = { ctx -> PlayerView(ctx).apply {
-                useController = false
-            } }, update = {
-                it.player = now.player
-                it.resizeMode = if (fill) AspectRatioFrameLayout.RESIZE_MODE_ZOOM else AspectRatioFrameLayout.RESIZE_MODE_FIT
-            }, onRelease = { it.player = null },
-                modifier = Modifier.fillMaxSize())
+            val embedded = now.proResPlayback
+            if (embedded != null) {
+                key(embedded) {
+                    AndroidView(factory = { VLCVideoLayout(it).also(embedded::attach) },
+                        update = { embedded.scale(fill) }, onRelease = embedded::detach,
+                        modifier = Modifier.fillMaxSize())
+                }
+            } else {
+                AndroidView(factory = { ctx -> PlayerView(ctx).apply {
+                    useController = false
+                } }, update = {
+                    it.player = now.player
+                    it.resizeMode = if (fill) AspectRatioFrameLayout.RESIZE_MODE_ZOOM else AspectRatioFrameLayout.RESIZE_MODE_FIT
+                }, onRelease = { it.player = null },
+                    modifier = Modifier.fillMaxSize())
+            }
             Box(Modifier.fillMaxSize().videoGestures(now, levels, locked,
                 { controls = !controls; activity++ },
                 { gesture = it; activity++ }
@@ -195,8 +215,15 @@ internal fun PlayerScreen(
             }
         }
     }
-    if (settings) ModalBottomSheet(onDismissRequest = { settings = false }, containerColor = SurfaceRaised) {
-        PlaybackSettings(now, orientation, changeOrientation, { settings = false; openOriginal() }) { settings = false }
+    if (settings) ModalBottomSheet(onDismissRequest = { settings = false; showDiagnostics = false },
+        sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = !now.audio), containerColor = SurfaceRaised) {
+        val diagnostics = now.diagnostics
+        if (showDiagnostics && diagnostics != null) {
+            PlaybackDiagnosticsPanel(now, diagnostics) { showDiagnostics = false }
+        } else {
+            PlaybackSettings(now, orientation, changeOrientation, { settings = false; openOriginal() },
+                { showDiagnostics = true }) { settings = false }
+        }
     }
     if (queueOpen) ModalBottomSheet(onDismissRequest = { queueOpen = false }, containerColor = SurfaceRaised) {
         Column(Modifier.fillMaxWidth().heightIn(max = 480.dp).padding(horizontal = 20.dp)) {
@@ -253,7 +280,7 @@ private fun GestureOverlay(hint: GestureFeedback, modifier: Modifier) {
 @Composable
 private fun PlaybackSettings(now: NowPlaying, orientation: VideoOrientation,
                              changeOrientation: (VideoOrientation) -> Unit,
-                             openOriginal: () -> Unit, close: () -> Unit) {
+                             openOriginal: () -> Unit, openDiagnostics: () -> Unit, close: () -> Unit) {
     LazyColumn(Modifier.fillMaxWidth().heightIn(max = 480.dp), contentPadding = PaddingValues(24.dp, 0.dp, 24.dp, 24.dp)) {
         item { Text("播放设置", style = MaterialTheme.typography.headlineSmall, modifier = Modifier.padding(bottom = 12.dp)) }
         if (now.audio) item {
@@ -276,6 +303,16 @@ private fun PlaybackSettings(now: NowPlaying, orientation: VideoOrientation,
                 modifier = Modifier.padding(bottom = 8.dp))
         }
         if (!now.audio) {
+            item {
+                Row(Modifier.fillMaxWidth().heightIn(min = 52.dp).clickable(onClick = openDiagnostics),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                    Icon(ControlIcons.Info, contentDescription = null, tint = Muted, modifier = Modifier.size(21.dp))
+                    Text("播放诊断", modifier = Modifier.weight(1f), style = MaterialTheme.typography.bodyLarge)
+                    Text("${now.stalls} 次缓冲 · 掉帧 ${now.droppedFrames}",
+                        style = MaterialTheme.typography.bodySmall, color = Muted, textAlign = TextAlign.End)
+                }
+            }
             item { VideoAutoNextRow(now) }
             if (now.canOpenOriginal) item { OriginalPlaybackButton(openOriginal) }
             item {
@@ -286,14 +323,18 @@ private fun PlaybackSettings(now: NowPlaying, orientation: VideoOrientation,
                     }
                 }
                 Text("解码", color = Muted)
-                Row(horizontalArrangement = Arrangement.spacedBy(7.dp)) {
-                    VideoDecoder.entries.forEach { mode ->
-                        FilterChip(now.decoder == mode, { now.selectDecoder(mode); close() }, { Text(mode.label) })
+                if (now.proResPlayback != null) {
+                    Text(now.decoderDescription, color = Muted, modifier = Modifier.padding(vertical = 8.dp))
+                } else {
+                    Row(horizontalArrangement = Arrangement.spacedBy(7.dp)) {
+                        VideoDecoder.entries.forEach { mode ->
+                            FilterChip(now.decoder == mode, { now.selectDecoder(mode); close() }, { Text(mode.label) })
+                        }
                     }
-                }
-                if (now.decoderName.isNotBlank()) {
-                    Text(now.decoderName, color = Muted, style = MaterialTheme.typography.labelSmall,
-                        maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.padding(bottom = 10.dp))
+                    if (now.decoderName.isNotBlank()) {
+                        Text(now.decoderName, color = Muted, style = MaterialTheme.typography.labelSmall,
+                            maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.padding(bottom = 10.dp))
+                    }
                 }
                 Text("画质", color = Muted)
                 Row(Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(5.dp)) {
@@ -316,12 +357,6 @@ private fun PlaybackSettings(now: NowPlaying, orientation: VideoOrientation,
                     FilterChip(now.rate == rate, { now.setSpeed(rate); close() },
                         { Text("${rate.toString().removeSuffix(".0")}×") })
                 }
-            }
-            if (!now.audio) {
-                Text("播放信息", color = Muted)
-                val first = if (now.firstFrameMs >= 0) "${now.firstFrameMs} 毫秒" else "等待画面"
-                Text("${now.quality.label} · 首帧 $first · 缓冲 ${now.stalls} 次 · 掉帧 ${now.droppedFrames}",
-                    style = MaterialTheme.typography.bodySmall, color = Muted, modifier = Modifier.padding(top = 4.dp))
             }
         }
     }

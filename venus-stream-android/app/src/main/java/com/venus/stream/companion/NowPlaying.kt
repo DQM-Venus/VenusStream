@@ -18,6 +18,7 @@ import androidx.core.content.ContextCompat
 import androidx.core.content.edit
 import androidx.media3.common.AudioAttributes
 import androidx.media3.common.C
+import androidx.media3.common.Format
 import androidx.media3.common.MediaItem
 import androidx.media3.common.MediaMetadata
 import androidx.media3.common.PlaybackException
@@ -25,7 +26,11 @@ import androidx.media3.common.Player
 import androidx.media3.common.TrackSelectionOverride
 import androidx.media3.common.Tracks
 import androidx.media3.common.VideoSize
+import androidx.media3.datasource.DataSource
+import androidx.media3.datasource.DataSpec
+import androidx.media3.datasource.TransferListener
 import androidx.media3.datasource.okhttp.OkHttpDataSource
+import androidx.media3.exoplayer.DecoderReuseEvaluation
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.exoplayer.DefaultRenderersFactory
 import androidx.media3.exoplayer.ExoPlaybackException
@@ -50,7 +55,10 @@ import kotlinx.coroutines.yield
 import org.json.JSONArray
 import org.json.JSONObject
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicLong
+import java.io.IOException
 import kotlin.math.roundToLong
+import org.videolan.libvlc.MediaPlayer as VlcPlayer
 
 internal data class Caption(val start: Long, val end: Long?, val text: String)
 internal data class CaptionTrack(val id: String, val label: String, val format: String = "")
@@ -176,6 +184,7 @@ internal class NowPlaying(
     private val app = context.applicationContext
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
     val audio = initial.kind == "audio"
+    val diagnostics = if (audio) null else PlaybackDiagnostics()
     var entry by mutableStateOf(initial)
         private set
     var queue: List<LibraryEntry> by mutableStateOf(previousVideo?.queue ?: listOf(initial))
@@ -183,7 +192,8 @@ internal class NowPlaying(
     private val queueIndex get() = queue.indexOfFirst { it.id == entry.id }
     val previousEntry get() = queue.getOrNull(queueIndex - 1)
     val nextEntry get() = queueIndex.takeIf { it >= 0 }?.let { queue.getOrNull(it + 1) }
-    val ended get() = player?.playbackState == Player.STATE_ENDED && !compatibleContinues
+    val ended get() = if (proResPlayback != null) proResEnded
+        else player?.playbackState == Player.STATE_ENDED && !compatibleContinues
     private val playbackPreferences = app.getSharedPreferences("venus-ui", Context.MODE_PRIVATE)
     var videoAutoNext by mutableStateOf(playbackPreferences.getBoolean("video-auto-next", false))
         private set
@@ -203,6 +213,8 @@ internal class NowPlaying(
         private set
     var buffered by mutableLongStateOf(0)
         private set
+    val bufferAhead get() = if (phase == PlayerPhase.Encoding || video?.playbackState == Player.STATE_IDLE) 0L
+        else (buffered - position).coerceAtLeast(0)
     var firstFrameMs by mutableLongStateOf(-1)
         private set
     var stalls by mutableIntStateOf(0)
@@ -221,8 +233,14 @@ internal class NowPlaying(
         private set
     var decoderName by mutableStateOf("")
         private set
+    val decoderDescription get() = listOfNotNull(activeDecoder?.label, decoderName.ifBlank { null })
+        .joinToString(" · ").ifBlank { "等待识别" }
     private var originalSize by mutableLongStateOf(0)
     val canOpenOriginal get() = !audio && originalSize > 0
+    private var proResOriginal = false
+    var proResPlayback by mutableStateOf<ProResPlayback?>(null)
+        private set
+    private var proResEnded by mutableStateOf(false)
     var captions by mutableStateOf<List<Caption>>(emptyList())
         private set
     private val audioCaptionEnds by derivedStateOf {
@@ -290,9 +308,19 @@ internal class NowPlaying(
     private var videoDecoders: Map<String, VideoDecoder> = emptyMap()
     private var synchronousVideoCodec = false
     private var videoFrameRendered = false
+    private var videoTraffic = AtomicLong()
+    private var lastVideoSeekAt: Long? = null
+    val deliveryLabel get() = when {
+        preparingQuality != null -> "正在准备${preparingQuality?.label}流"
+        quality == Quality.Original -> "局域网原文件直读"
+        else -> "服务端转码 · HLS"
+    }
 
     init {
-        if (!audio) createVideo(decoder)
+        if (!audio) {
+            diagnostics?.event(position, "打开视频，${quality.label} · ${decoder.label}")
+            createVideo(decoder)
+        }
         controllerFuture?.addListener({
             if (closed) return@addListener
             try {
@@ -335,6 +363,8 @@ internal class NowPlaying(
             originalSize = item.optLong("sizeBytes")
             val metadata = item.optJSONObject("metadata")
             if (metadata != null) {
+                proResOriginal = metadata.text("videoCodec").equals("prores", ignoreCase = true)
+                diagnostics?.setSource(metadata)
                 originDuration = (metadata.optDouble("durationSeconds", 0.0) * 1000).roundToLong()
                 val width = metadata.optInt("width")
                 val height = metadata.optInt("height")
@@ -362,6 +392,10 @@ internal class NowPlaying(
             var elapsed = 0
             while (true) {
                 sync()
+                if (proResPlayback == null) {
+                    diagnostics?.sample(videoTraffic.get(), video?.isLoading == true, phase, playing,
+                        position, bufferAhead, droppedFrames)
+                }
                 if (captionTrack != null && !audio) loadCaption()
                 if (playing && ++elapsed >= 20) {
                     elapsed = 0
@@ -505,9 +539,20 @@ internal class NowPlaying(
         }
         val renderers = DefaultRenderersFactory(app).setMediaCodecSelector(selector).setEnableDecoderFallback(true)
         if (synchronousVideoCodec) renderers.forceDisableMediaCodecAsynchronousQueueing()
+        val traffic = AtomicLong()
+        videoTraffic = traffic
+        diagnostics?.resetTransfer(0)
+        val sources = OkHttpDataSource.Factory(api.client).setTransferListener(object : TransferListener {
+            override fun onTransferInitializing(source: DataSource, dataSpec: DataSpec, isNetwork: Boolean) = Unit
+            override fun onTransferStart(source: DataSource, dataSpec: DataSpec, isNetwork: Boolean) = Unit
+            override fun onTransferEnd(source: DataSource, dataSpec: DataSpec, isNetwork: Boolean) = Unit
+            override fun onBytesTransferred(source: DataSource, dataSpec: DataSpec, isNetwork: Boolean, bytesTransferred: Int) {
+                if (isNetwork) traffic.addAndGet(bytesTransferred.toLong())
+            }
+        })
         val next = ExoPlayer.Builder(app, renderers)
             .setAudioAttributes(AudioAttributes.DEFAULT, true).setHandleAudioBecomingNoisy(true)
-            .setMediaSourceFactory(DefaultMediaSourceFactory(OkHttpDataSource.Factory(api.client))).build()
+            .setMediaSourceFactory(DefaultMediaSourceFactory(sources)).build()
         video = next
         attachPlayer(next)
         next.trackSelectionParameters = next.trackSelectionParameters.buildUpon()
@@ -518,16 +563,34 @@ internal class NowPlaying(
                 if (video !== next) return
                 decoderName = name
                 activeDecoder = known[name]
+                diagnostics?.event(position, "启用解码器 $name，初始化 $initializationDuration 毫秒")
+            }
+
+            override fun onVideoInputFormatChanged(time: AnalyticsListener.EventTime, format: Format,
+                decoderReuseEvaluation: DecoderReuseEvaluation?) {
+                if (video !== next) return
+                diagnostics?.setInput(format)
+                diagnostics?.let { it.event(position, "解码输入 ${it.input.label}") }
             }
 
             override fun onDroppedVideoFrames(time: AnalyticsListener.EventTime, dropped: Int, elapsedMs: Long) {
                 if (video !== next) return
                 droppedFrames += dropped
+                diagnostics?.event(position, "掉帧 $dropped 帧，统计窗口 $elapsedMs 毫秒，余量 ${milliseconds(bufferAhead)}")
+            }
+
+            override fun onLoadError(time: AnalyticsListener.EventTime,
+                loadEventInfo: androidx.media3.exoplayer.source.LoadEventInfo,
+                mediaLoadData: androidx.media3.exoplayer.source.MediaLoadData, error: IOException, wasCanceled: Boolean) {
+                if (video !== next || wasCanceled) return
+                val status = (error as? androidx.media3.datasource.HttpDataSource.InvalidResponseCodeException)?.responseCode
+                diagnostics?.event(position, "媒体读取失败 · ${status?.let { "HTTP $it" } ?: error.javaClass.simpleName}")
             }
         })
     }
 
     fun selectDecoder(mode: VideoDecoder) {
+        if (proResPlayback != null) return
         if (mode != decoder) replaceVideo(mode, synchronous = false)
     }
 
@@ -537,6 +600,9 @@ internal class NowPlaying(
         val restorePosition = if (previous.playbackState != Player.STATE_IDLE) previous.currentPosition
             else (position - base).coerceAtLeast(0)
         val gain = previous.volume
+        diagnostics?.bufferEnded(position, recovered = false)
+        diagnostics?.event(position, if (synchronous) "原档位使用同步解码重试" else "切换至${mode.label}解码")
+        diagnostics?.setInput(null)
         decoder = mode
         synchronousVideoCodec = synchronous
         videoFrameRendered = false
@@ -562,11 +628,111 @@ internal class NowPlaying(
         base = 0
         quality = Quality.Original
         preparingQuality = null
+        if (proResOriginal) {
+            loadProRes(at)
+            return
+        }
         prepare(api.url("$mediaPath/stream").toString(), at, false)
+    }
+
+    private fun loadProRes(at: Long) {
+        position = safePosition(at)
+        buffered = position
+        phase = PlayerPhase.Loading
+        failure = ""
+        playing = false
+        proResEnded = false
+        videoFrameRendered = false
+        activeDecoder = VideoDecoder.Software
+        decoderName = "LibVLC"
+        diagnostics?.event(position, "使用 LibVLC 软解 ProRes 原片")
+        try {
+            val target = ProResPlayback.open(app, api, entry, originalSize, position, ::onProResEvent, ::pause)
+            proResPlayback = target
+            target.speed(rate)
+            if (desired) desired = target.play()
+        } catch (error: Exception) {
+            failProRes(error)
+        } catch (error: LinkageError) {
+            failProRes(error)
+        }
+    }
+
+    private fun onProResEvent(event: VlcPlayer.Event) {
+        val target = proResPlayback ?: return
+        when (event.type) {
+            VlcPlayer.Event.Playing -> {
+                if (videoFrameRendered) {
+                    phase = PlayerPhase.Ready
+                    diagnostics?.bufferEnded(position, recovered = true)
+                }
+                target.speed(rate)
+                applyAudio()
+                if (desired) {
+                    playing = true
+                    started = true
+                } else target.pause()
+            }
+            VlcPlayer.Event.Paused -> {
+                playing = false
+                record()
+            }
+            VlcPlayer.Event.Buffering -> {
+                if (!desired || !videoFrameRendered) return
+                if (event.buffering >= 100f) {
+                    phase = PlayerPhase.Ready
+                    diagnostics?.bufferEnded(position, recovered = true)
+                } else if (phase == PlayerPhase.Ready) {
+                    phase = PlayerPhase.Buffering
+                    val afterSeek = lastVideoSeekAt?.let { SystemClock.elapsedRealtime() - it < 1_500 } == true
+                    if (!afterSeek) {
+                        stalls++
+                        diagnostics?.bufferStarted(position, 0)
+                    }
+                }
+            }
+            VlcPlayer.Event.EndReached -> {
+                sync()
+                if (!videoFrameRendered) {
+                    failProRes()
+                    return
+                }
+                val autoAdvance = started && desired && videoAutoNext
+                position = duration.takeIf { it > 0 } ?: position
+                playing = false
+                desired = false
+                proResEnded = true
+                phase = PlayerPhase.Ready
+                target.pause()
+                record(true)
+                if (autoAdvance) scheduleNextVideo()
+            }
+            VlcPlayer.Event.EncounteredError -> failProRes()
+        }
+    }
+
+    private fun releaseProRes() {
+        proResPlayback?.close()
+        proResPlayback = null
+    }
+
+    private fun failProRes(error: Throwable? = null) {
+        if (error != null) Log.w("VenusPlayback", "无法启动 LibVLC", error)
+        releaseProRes()
+        playing = false
+        phase = PlayerPhase.Failed
+        failure = "内置 LibVLC 无法播放此原片。可用本机播放器打开，或手动选择「兼容」。"
+        diagnostics?.bufferEnded(position, recovered = false)
+        diagnostics?.event(position, "LibVLC 原片播放失败")
     }
 
     private fun prepare(url: String, at: Long, hls: Boolean) {
         val target = player ?: return
+        if (!audio) {
+            diagnostics?.setInput(null)
+            diagnostics?.resetTransfer(videoTraffic.get())
+            diagnostics?.event(base + at, "准备播放 · $deliveryLabel")
+        }
         videoFrameRendered = false
         activeDecoder = null
         decoderName = ""
@@ -592,7 +758,7 @@ internal class NowPlaying(
 
     fun selectQuality(target: Quality) {
         if (audio) return
-        switchSource(target, position)
+        switchSource(target, if (ended) 0 else position)
     }
 
     private fun switchSource(target: Quality, at: Long) {
@@ -603,6 +769,11 @@ internal class NowPlaying(
         sourceJob?.cancel()
         nextPosition = safePosition(at)
         position = nextPosition
+        diagnostics?.bufferEnded(position, recovered = false)
+        diagnostics?.setInput(null)
+        diagnostics?.resetTransfer(videoTraffic.get())
+        diagnostics?.event(position, "请求${target.label}档位")
+        releaseProRes()
         player?.stop()
         if (target == Quality.Original) {
             cancelCompatible(previous)
@@ -668,10 +839,14 @@ internal class NowPlaying(
     }
 
     private fun applyAudio() {
+        val selected = audioTracks.indexOfFirst { it.index == audioIndex }
+        proResPlayback?.let {
+            it.selectAudio(selected)
+            return
+        }
         val current = player ?: return
         val groups = current.currentTracks.groups.filter { it.type == C.TRACK_TYPE_AUDIO }
             .flatMap { group -> (0 until group.length).map { group to it } }
-        val selected = audioTracks.indexOfFirst { it.index == audioIndex }
         val target = groups.getOrNull(selected)
         if (target != null && target.first.isTrackSupported(target.second)) {
             val override = TrackSelectionOverride(target.first.mediaTrackGroup, target.second)
@@ -807,6 +982,17 @@ internal class NowPlaying(
             retry()
             return
         }
+        proResPlayback?.let {
+            when {
+                proResEnded -> {
+                    desired = true
+                    switchSource(Quality.Original, 0)
+                }
+                desired -> pause()
+                else -> desired = it.play()
+            }
+            return
+        }
         val current = player
         if (current?.playbackState == Player.STATE_ENDED) {
             seek(0)
@@ -816,23 +1002,43 @@ internal class NowPlaying(
         }
         desired = !desired
         player?.playWhenReady = desired
-        if (!desired) record()
+        if (!desired) {
+            diagnostics?.bufferEnded(position, recovered = false)
+            record()
+        }
     }
 
     fun pause() {
         desired = false
+        diagnostics?.bufferEnded(position, recovered = false)
         reconnectJob?.cancel()
-        player?.pause()
+        val embedded = proResPlayback
+        if (embedded != null) {
+            sync()
+            embedded.pause()
+        } else player?.pause()
         record()
     }
 
     fun seek(at: Long) {
         cancelAutoNext()
         val target = safePosition(at)
-        val current = player ?: return
-        if (!audio && (phase == PlayerPhase.Encoding || compatibleId != null && target !in base..buffered)) {
+        if (!audio) {
+            diagnostics?.bufferEnded(position, recovered = false)
+            diagnostics?.event(target, "调整进度")
+            lastVideoSeekAt = SystemClock.elapsedRealtime()
+        }
+        val embedded = proResPlayback
+        if (embedded != null) {
+            if (proResEnded || !embedded.seek(target)) switchSource(Quality.Original, target)
+            else {
+                position = target
+                record()
+            }
+        } else if (!audio && (phase == PlayerPhase.Encoding || compatibleId != null && target !in base..buffered)) {
             switchSource(preparingQuality ?: quality, target)
         } else {
+            val current = player ?: return
             current.seekTo((target - base).coerceAtLeast(0))
             position = target
             record()
@@ -842,8 +1048,16 @@ internal class NowPlaying(
 
     fun setSpeed(speed: Float, remember: Boolean = true) {
         if (remember) rate = speed
-        player?.setPlaybackSpeed(speed)
+        val embedded = proResPlayback
+        if (embedded != null) embedded.speed(speed) else player?.setPlaybackSpeed(speed)
     }
+
+    var localVolume: Float
+        get() = proResPlayback?.volume ?: player?.volume ?: 1f
+        set(value) {
+            val embedded = proResPlayback
+            if (embedded != null) embedded.volume = value else player?.volume = value
+        }
 
     private fun syncListeningMode(extras: Bundle) {
         listeningMode = AudioListeningMode.fromId(extras.getString(AudioService.LISTENING_MODE_KEY))
@@ -880,7 +1094,7 @@ internal class NowPlaying(
         }
     }
 
-    fun record(ended: Boolean = player?.playbackState == Player.STATE_ENDED) {
+    fun record(ended: Boolean = this.ended) {
         if (audio || !started) return
         if (writer == null) writer = ProgressWriter(api, entry.id)
         writer?.save(position, duration, ended)
@@ -905,6 +1119,7 @@ internal class NowPlaying(
 
     override fun onRenderedFirstFrame() {
         if (firstFrameMs < 0) firstFrameMs = SystemClock.elapsedRealtime() - openedAt
+        if (!videoFrameRendered) diagnostics?.event(position, "画面已渲染")
         if (!videoFrameRendered && synchronousVideoCodec) {
             val format = video?.videoFormat
             Log.i("VenusPlayback", "同步模式已出画：档位=${quality.code}，解码器=$decoderName，" +
@@ -921,12 +1136,17 @@ internal class NowPlaying(
 
     override fun onPlaybackStateChanged(state: Int) {
         if (state == Player.STATE_IDLE) return
-        if (state == Player.STATE_BUFFERING && started && desired && phase == PlayerPhase.Ready) stalls++
+        val afterSeek = lastVideoSeekAt?.let { SystemClock.elapsedRealtime() - it < 1_500 } == true
+        if (state == Player.STATE_BUFFERING && started && desired && phase == PlayerPhase.Ready && !afterSeek) {
+            stalls++
+            diagnostics?.bufferStarted(position, bufferAhead)
+        }
         phase = when (state) {
             Player.STATE_BUFFERING -> if (started) PlayerPhase.Buffering else PlayerPhase.Loading
             else -> PlayerPhase.Ready
         }
         if (state == Player.STATE_READY) {
+            diagnostics?.bufferEnded(position, recovered = true)
             reconnectAttempts = 0
             sync()
             if (!audio && player?.currentTracks?.isTypeSelected(C.TRACK_TYPE_VIDEO) == false) {
@@ -936,12 +1156,15 @@ internal class NowPlaying(
                     phase = PlayerPhase.Failed
                     failure = "设备无法解码此视频。"
                 }
+                diagnostics?.event(position, "未找到可解码的视频轨道")
                 player?.pause()
                 return
             }
             if (quality == Quality.Original && !audio) onTracksChanged(player?.currentTracks ?: Tracks.EMPTY)
         }
         if (state == Player.STATE_ENDED) {
+            diagnostics?.bufferEnded(position, recovered = false)
+            diagnostics?.event(position, "当前流播放结束")
             sync()
             if (!audio && compatibleContinues && desired && position > base + 1_000 &&
                 (originDuration == 0L || position + 1_000 < originDuration)) {
@@ -960,6 +1183,8 @@ internal class NowPlaying(
         val status = generateSequence(error as Throwable) { it.cause }
             .filterIsInstance<androidx.media3.datasource.HttpDataSource.InvalidResponseCodeException>()
             .firstOrNull()?.responseCode
+        diagnostics?.bufferEnded(position, recovered = false)
+        diagnostics?.event(position, "播放错误 · ${error.errorCodeName}${status?.let { " · HTTP $it" }.orEmpty()}")
         if (status == 401) {
             onRevoked()
             return
@@ -1016,6 +1241,8 @@ internal class NowPlaying(
 
     private fun fail(error: Throwable) {
         if (error is CancellationException) return
+        diagnostics?.bufferEnded(position, recovered = false)
+        diagnostics?.event(position, "播放准备失败 · ${(error as? ApiFailure)?.let { "HTTP ${it.status}" } ?: error.javaClass.simpleName}")
         if (error is ApiFailure && error.status == 401) {
             onRevoked()
             return
@@ -1028,6 +1255,21 @@ internal class NowPlaying(
     }
 
     private fun sync() {
+        proResPlayback?.let { embedded ->
+            if (!proResEnded) {
+                embedded.position.takeIf { it > 0 }?.let { position = it }
+                embedded.duration.takeIf { it > 0 }?.let { duration = it }
+                buffered = position
+                embedded.stats?.let { stats ->
+                    droppedFrames = stats.lostPictures.coerceAtLeast(0)
+                    if (stats.displayedPictures > 0 && !videoFrameRendered) {
+                        onRenderedFirstFrame()
+                        phase = PlayerPhase.Ready
+                    }
+                }
+            }
+            return
+        }
         val current = player ?: return
         if (current.currentMediaItem?.mediaId != "native:${entry.id}" || phase == PlayerPhase.Encoding ||
             current.playbackState == Player.STATE_IDLE) return
@@ -1051,6 +1293,7 @@ internal class NowPlaying(
         captionsJob?.cancel()
         reconnectJob?.cancel()
         scope.coroutineContext[Job]?.cancel()
+        releaseProRes()
         player?.removeListener(this)
         video?.release()
         controllerFuture?.let { MediaController.releaseFuture(it) }

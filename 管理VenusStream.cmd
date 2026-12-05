@@ -12,8 +12,18 @@ if errorlevel 1 (
 exit /b 0
 :VENUS_POWERSHELL
 $ErrorActionPreference = 'Stop'
-$base = 'http://127.0.0.1:8090'
+$project = Split-Path -Parent $env:VENUS_MANAGE_SCRIPT
+$portableSettings = Join-Path $project 'portable\settings.ps1'
+$portable = $null
+if (Test-Path -LiteralPath $portableSettings -PathType Leaf) {
+    . ([scriptblock]::Create([IO.File]::ReadAllText($portableSettings, [Text.Encoding]::UTF8)))
+    $portable = Get-VenusPortableSettings $project
+    Assert-VenusPortableRunning $portable
+}
+$port = if ($portable) { $portable.webPort } else { 8090 }
+$base = "http://127.0.0.1:$port"
 $session = New-Object Microsoft.PowerShell.Commands.WebRequestSession
+if ($portable) { $session.Proxy = [Net.GlobalProxySelection]::GetEmptyWebProxy() }
 $csrf = @{}
 
 function Invoke-Manage([string]$Path, [string]$Method = 'GET', $Data = $null) {
@@ -137,8 +147,11 @@ while ($true) {
             3 { Invoke-Manage '/api/library/scan' 'POST' @{} | Out-Null; Write-Host '已提交扫描。' }
             4 { Invoke-Manage '/api/maintenance/backups' 'POST' @{} | Out-Null; Write-Host '数据库备份已创建。' }
             5 {
-                $folder = [Environment]::GetEnvironmentVariable('VENUS_MEDIA_ROOT', 'User')
-                if (!$folder) { $folder = $env:VENUS_MEDIA_ROOT }
+                if ($portable) { $folder = $portable.mediaRoot }
+                else {
+                    $folder = [Environment]::GetEnvironmentVariable('VENUS_MEDIA_ROOT', 'User')
+                    if (!$folder) { $folder = $env:VENUS_MEDIA_ROOT }
+                }
                 if (!$folder -or !(Test-Path -LiteralPath $folder -PathType Container)) { throw '没有找到已配置的媒体目录。' }
                 Invoke-Item -LiteralPath $folder
             }

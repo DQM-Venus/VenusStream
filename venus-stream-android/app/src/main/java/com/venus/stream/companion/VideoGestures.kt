@@ -47,12 +47,12 @@ internal class PlaybackLevels(private val host: Activity, private val now: NowPl
         return value
     }
 
-    fun volume(): Float = if (fixed) now.player?.volume ?: 1f
+    fun volume(): Float = if (fixed) now.localVolume
         else ((audio.getStreamVolume(stream) - minimum) / adjustableVolume.toFloat()).coerceIn(0f, 1f)
 
     fun volume(level: Float): Float {
         val value = level.coerceIn(0f, 1f)
-        if (fixed) now.player?.volume = value
+        if (fixed) now.localVolume = value
         else {
             val target = minimum + (value * adjustableVolume).roundToInt()
             if (target != audio.getStreamVolume(stream)) audio.setStreamVolume(stream, target, 0)

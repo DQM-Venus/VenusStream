@@ -12,9 +12,17 @@ if errorlevel 1 (
 exit /b 0
 :VENUS_POWERSHELL
 $ErrorActionPreference = 'Stop'
-$port = 8090
 $project = Split-Path -Parent $env:VENUS_STOP_SCRIPT
-$jar = Join-Path $project 'venus-stream-server\target\venus-stream-server-0.2.0.jar'
+$portableSettings = Join-Path $project 'portable\settings.ps1'
+$portable = $null
+if (Test-Path -LiteralPath $portableSettings -PathType Leaf) {
+    try {
+        . ([scriptblock]::Create([IO.File]::ReadAllText($portableSettings, [Text.Encoding]::UTF8)))
+        $portable = Get-VenusPortableSettings $project
+    } catch { [Console]::Error.WriteLine($_.Exception.Message); exit 1 }
+}
+$port = if ($portable) { $portable.webPort } else { 8090 }
+$jar = if ($portable) { $portable.jar } else { Join-Path $project 'venus-stream-server\target\venus-stream-server-0.2.0.jar' }
 $pattern = '(?i)(?:^|\s)-jar\s+(?:"{0}"|{0})(?=\s|$)' -f [regex]::Escape($jar)
 
 try {

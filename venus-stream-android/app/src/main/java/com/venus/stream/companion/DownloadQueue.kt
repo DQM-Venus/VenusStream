@@ -10,7 +10,9 @@ import android.content.Intent
 import android.net.Uri
 import android.os.IBinder
 import android.os.ParcelFileDescriptor
+import android.os.SystemClock
 import android.provider.DocumentsContract
+import android.text.format.Formatter
 import androidx.core.content.ContextCompat
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
@@ -18,6 +20,8 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -33,6 +37,7 @@ import java.io.IOException
 import java.net.URLDecoder
 import java.nio.charset.StandardCharsets
 import java.util.UUID
+import java.util.concurrent.atomic.AtomicLong
 
 internal enum class DownloadState(val label: String) {
     Waiting("等待下载"), Running("下载中"), Paused("已暂停"), Failed("下载失败"), Complete("已下载"), Canceled("已取消")
@@ -41,8 +46,11 @@ internal enum class DownloadState(val label: String) {
 internal data class DownloadTask(
     val key: String, val mediaId: String, val fileName: String, val source: String, val folder: String,
     val state: DownloadState = DownloadState.Waiting, val document: String = "", val validator: String = "",
-    val total: Long = 0, val written: Long = 0, val error: String = ""
+    val total: Long = 0, val written: Long = 0, val error: String = "", val bytesPerSecond: Long? = null
 ) {
+    fun speedLabel(context: Context): String? = bytesPerSecond?.takeIf { state == DownloadState.Running }
+        ?.let { Formatter.formatShortFileSize(context, it) + "/s" }
+
     fun json() = JSONObject().put("key", key).put("media", mediaId).put("name", fileName)
         .put("source", source).put("folder", folder).put("state", state.name).put("document", document)
         .put("validator", validator).put("total", total).put("written", written).put("error", error)
@@ -86,7 +94,7 @@ internal class DownloadQueue private constructor(private val app: Context) {
     @Synchronized
     fun claim(): DownloadTask? {
         val task = data.value.firstOrNull { it.state == DownloadState.Waiting } ?: return null
-        val running = task.copy(state = DownloadState.Running, error = "")
+        val running = task.copy(state = DownloadState.Running, error = "", bytesPerSecond = null)
         activeKey = task.key
         update(running)
         return running
@@ -283,12 +291,13 @@ class DownloadService : Service() {
             .setAction("com.venus.stream.DOWNLOADS"), PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE)
         return Notification.Builder(this, "venus-downloads").setSmallIcon(android.R.drawable.stat_sys_download)
             .setContentTitle("VenusStream · 下载").setContentText(task?.fileName ?: "正在准备")
+            .setSubText(task?.speedLabel(this))
             .setOnlyAlertOnce(true).setOngoing(true).setContentIntent(open)
             .setProgress(100, task?.let { downloadPercent(it.written, it.total) } ?: 0, task == null).build()
     }
 
-    private fun transfer(task: DownloadTask) {
-        val binding = BindingStore.read(this)?.takeIf { downloadSource(it) == task.source }
+    private suspend fun transfer(task: DownloadTask): Unit = coroutineScope {
+        val binding = BindingStore.read(this@DownloadService)?.takeIf { downloadSource(it) == task.source }
             ?: throw DownloadFailure("请先连接下载来源的电脑。")
         val api = DeviceApi(binding)
         val request = Request.Builder().url(api.url("/api/media/${task.mediaId}/download"))
@@ -314,7 +323,7 @@ class DownloadService : Service() {
                 it.copy(document = document.toString(), fileName = source.name, total = source.length)
             }) {
             if (savedDocument == null) DocumentsContract.deleteDocument(resolver, document)
-            return
+            return@coroutineScope
         }
         val descriptor = resolver.openFileDescriptor(document, "rw")
             ?: throw DownloadFailure("无法打开下载文件。")
@@ -324,7 +333,7 @@ class DownloadService : Service() {
             val offset = if (task.validator == source.tag && size <= source.length) size else 0
             if (offset == 0L) file.truncate(0)
             file.position(offset)
-            if (!queue.changeRunning(task.key) { it.copy(validator = source.tag, written = offset) }) return
+            if (!queue.changeRunning(task.key) { it.copy(validator = source.tag, written = offset) }) return@coroutineScope
             if (offset < source.length) {
                 val get = request.get()
                 if (offset > 0) get.header("Range", "bytes=$offset-")
@@ -339,31 +348,49 @@ class DownloadService : Service() {
                     }
                     val input = response.body?.byteStream() ?: throw DownloadFailure("服务器没有返回文件内容。")
                     val bytes = ByteArray(128 * 1024)
-                    var written = offset
-                    var reported = offset
-                    while (queue.working(task.key)) {
-                        val count = input.read(bytes)
-                        if (count < 0) break
-                        if (written + count > source.length) throw DownloadFailure("源文件长度在传输中发生了变化。")
-                        output.write(bytes, 0, count)
-                        written += count
-                        if (written - reported >= 512 * 1024) {
-                            queue.changeRunning(task.key, persist = false) { it.copy(written = written) }
-                            reported = written
+                    val progress = AtomicLong(offset)
+                    val startedAt = SystemClock.elapsedRealtime()
+                    val meter = launch {
+                        var lastPosition = offset
+                        var lastTime = startedAt
+                        while (true) {
+                            delay(1_000)
+                            val now = SystemClock.elapsedRealtime()
+                            val position = progress.get()
+                            val rate = (position - lastPosition) * 1_000 / (now - lastTime).coerceAtLeast(1L)
+                            if (!queue.changeRunning(task.key, persist = false) {
+                                    it.copy(written = position, bytesPerSecond = rate)
+                                }) break
+                            lastPosition = position
+                            lastTime = now
                         }
                     }
-                    if (!queue.working(task.key)) return
+                    var written = offset
+                    try {
+                        while (queue.working(task.key)) {
+                            val count = input.read(bytes)
+                            if (count < 0) break
+                            if (written + count > source.length) throw DownloadFailure("源文件长度在传输中发生了变化。")
+                            output.write(bytes, 0, count)
+                            written += count
+                            progress.set(written)
+                        }
+                    } finally {
+                        meter.cancel()
+                    }
+                    if (!queue.working(task.key)) return@coroutineScope
                     if (written != source.length) throw DownloadFailure("文件尚未下载完整，请重试。")
                 }
             }
             file.force(false)
         }
         synchronized(queue) {
-            if (!queue.working(task.key)) return
+            if (!queue.working(task.key)) return@coroutineScope
             val complete = DocumentsContract.renameDocument(resolver, document, source.name)
                 ?: throw DownloadFailure("无法给下载文件恢复原名，请检查目标文件夹权限。")
             queue.changeRunning(task.key) {
-                it.copy(state = DownloadState.Complete, document = complete.toString(), written = source.length)
+                it.copy(state = DownloadState.Complete, document = complete.toString(), written = source.length,
+                    bytesPerSecond = null)
             }
         }
     }

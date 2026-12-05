@@ -2,9 +2,20 @@
 
 VenusStream 是运行在 Windows 上的私人媒体库。安卓手机和平板使用同一个原生 App，按电脑目录浏览媒体，共享收藏、历史和播放进度。迁移期间也可以继续使用网页。
 
-## 启动与首次配置
+## 下载与首次配置
 
-从 GitHub 克隆源码后，先按[构建与升级](#构建与升级)生成服务端发布包。
+在 [GitHub Releases](https://github.com/DQM-Venus/VenusStream/releases) 下载最新版 **安卓 APK**。电脑可下载 [Windows x64 便携 ZIP](https://github.com/DQM-Venus/VenusStream/releases/tag/v1.5.3)，适用于 Windows 10 或 11 x64，已内置 Java 21、FFmpeg 和 FFprobe。
+
+1. 完整解压 ZIP，双击 `启动VenusStream.cmd`，在电脑网页上创建管理员账户。
+2. 把文件放入包内的 `媒体库`，也可以双击 `切换VenusStream资源库.cmd` 选择已有目录。
+3. 手机或平板与电脑接入同一局域网。双击电脑上的 `管理VenusStream.cmd`，选「生成设备配对二维码」，再用安卓 App 扫码。
+4. 双击 `结束VenusStream.cmd` 停止服务。
+
+已有便携版的用户可按[保留数据升级与恢复](docs/Windows便携版.md)迁移账户、设备配对、收藏和进度。
+
+## 从源码启动
+
+开发或自定义构建可按[从源码构建](#从源码构建)生成服务端发布包。
 
 在 Windows 上双击 [启动 VenusStream.cmd](启动VenusStream.cmd)，即可用已保存的配置启动服务并打开本机网页。同一局域网的设备可以通过电脑的局域网 IPv4 地址访问。服务已运行时，脚本直接打开网页。
 双击 [结束 VenusStream.cmd](结束VenusStream.cmd) 可关闭本机服务。
@@ -46,13 +57,14 @@ java -jar .\venus-stream-server-0.2.0.jar `
 ## 安卓手机和平板
 
 1. 双击 [启动VenusStream.cmd](启动VenusStream.cmd)，再双击 [管理VenusStream.cmd](管理VenusStream.cmd)，使用已有电脑端账户登录。首次安装可以在管理工具中创建账户。
-2. 安装 `venus-stream-android/app/build/outputs/apk/debug/app-debug.apk`。让手机或平板与电脑连接同一个局域网。
+2. 安装 [GitHub Releases](https://github.com/DQM-Venus/VenusStream/releases/latest) 中的安卓 APK。让手机或平板与电脑连接同一个局域网。
 3. 电脑管理工具选择「生成设备配对二维码」，在 App 中扫码。也可在电脑上复制配对链接，并在 App 中粘贴。二维码五分钟内一次有效。
 
 配对完成后，App 通过 TCP 8091 的 HTTPS 入口自动连接。电脑 IP 变动时，在 App 的「设置」中更新地址。需要取消设备权限时，在电脑管理工具中查看并解绑设备。管理工具也可提交扫描、创建备份和打开媒体目录。用 Windows 文件资源管理器上传、移动或创建目录后，可以等待自动扫描或在管理工具中手动触发。
 
 - 视频画面左侧上下滑调亮度，右侧上下滑调媒体音量。横向滑动调整进度，松手后跳转。左右双击跳转 15 秒，长按临时以 2 倍速播放。播放控制栏可锁定手势、切换画面适应方式和全屏。
-- 默认用设备解码器播放原片。画质有「原画」「兼容」「流畅」三档，由用户手动选择。解码方式可单独选「自动」「硬解」或「软解」，软解使用安卓系统提供的解码器。
+- 原画播放 ProRes 时使用内嵌的 LibVLC 软解，其他视频使用 Media3。画质有「原画」「兼容」「流畅」三档，由用户手动选择。
+- 「播放设置」中的「播放诊断」显示源视频规格、解码方式、缓冲和掉帧信息。
 - 全屏默认跟随重力，可在播放设置中单独选横屏或竖屏，退出全屏恢复系统方向设置。
 - 「用本机播放器打开原片」会让系统选择支持的播放器，并通过局域网按需读取原文件。可以拖动进度，也可以在原生解码失败时使用这个入口。
 - 音频页在手机上单栏显示字幕和播放控制，在平板宽屏上分栏显示。点字幕行可跳转，手动滚动后点准星图标回到当前句。字幕面板可选 SRT、ASS、VTT、LRC 轨道，也可每次提前或延后 0.25 秒。
@@ -83,11 +95,13 @@ java -jar .\venus-stream-server-0.2.0.jar `
 
 将示例地址换成 Windows 主机的实际局域网 IP，Windows 防火墙仅向专用网络的本地子网开放 TCP 8443。平板在浏览器中打开对应的 HTTPS 地址，使用与电脑相同的账户。采用局域网地址绑定时，电脑也从对应的 HTTPS 地址访问。可写范围管理在本机回环入口完成。
 
-## 构建与升级
+## 从源码构建
 
-1. 在 `venus-stream-android` 执行 `gradle --console=plain :app:assembleDebug`，需要 Android SDK 35 和 Gradle 8.11.1。
+1. 安装 Android SDK Platform 36 和 Build Tools 35.0.0，在 `venus-stream-android` 执行 `.\gradlew.bat --console=plain :app:assembleDebug`。LibVLC 的许可、对应源码和替换构建方式见 [LibVLC 许可说明](venus-stream-android/app/src/main/assets/licenses/LibVLC.md)。
 2. 在 `venus-stream-web` 执行 `npm.cmd ci` 和 `npm.cmd run build`。
 3. 在 `venus-stream-server` 执行 `.\mvnw.cmd verify -Prelease`。发布包位于 `venus-stream-server/target/venus-stream-server-0.2.0.jar`，包括网页和安卓安装包。
+
+Windows 便携包的构建、验收和发布产物说明见[便携包构建](docs/Windows便携版.md#便携包构建)。
 
 开发时 Vite 默认将 `/api` 代理到本机 8090。
 

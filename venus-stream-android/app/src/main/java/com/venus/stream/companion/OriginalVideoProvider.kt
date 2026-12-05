@@ -47,42 +47,36 @@ class OriginalVideoProvider : ContentProvider() {
     override fun openFile(uri: Uri, mode: String): ParcelFileDescriptor {
         val file = find(uri) ?: throw FileNotFoundException("原片访问已失效，请从 VenusStream 重新打开。")
         if (mode != "r") throw FileNotFoundException("原片只能读取。")
-        val storage = context?.getSystemService(StorageManager::class.java)
-            ?: throw FileNotFoundException("设备无法打开原片。")
-        if (openReaders.incrementAndGet() > MAX_READERS) {
-            openReaders.decrementAndGet()
-            throw FileNotFoundException("同时打开的原片过多。")
-        }
-        return try {
-            storage.openProxyFileDescriptor(ParcelFileDescriptor.MODE_READ_ONLY, RangeReader(file), fileThread)
-        } catch (exception: Exception) {
-            openReaders.decrementAndGet()
-            throw FileNotFoundException("无法建立原片读取通道。").apply { initCause(exception) }
-        }
+        return openReader(context, RangeReader(file.api, file.path, file.size) { file.revoked })
     }
 
     override fun insert(uri: Uri, values: ContentValues?): Uri? = null
     override fun delete(uri: Uri, selection: String?, selectionArgs: Array<out String>?): Int = 0
     override fun update(uri: Uri, values: ContentValues?, selection: String?, selectionArgs: Array<out String>?): Int = 0
 
-    private class RangeReader(private val video: Share) : ProxyFileDescriptorCallback() {
+    private class RangeReader(
+        private val api: DeviceApi,
+        private val path: String,
+        private val length: Long,
+        private val revoked: () -> Boolean
+    ) : ProxyFileDescriptorCallback() {
         private var start = -1L
         private var buffer = ByteArray(0)
 
-        override fun onGetSize(): Long = video.size
+        override fun onGetSize(): Long = length
 
         override fun onRead(offset: Long, size: Int, data: ByteArray): Int {
-            if (video.revoked) throw ErrnoException("read", OsConstants.EACCES)
+            if (revoked()) throw ErrnoException("read", OsConstants.EACCES)
             if (offset < 0 || size < 0 || size > data.size) throw ErrnoException("read", OsConstants.EINVAL)
-            if (offset >= video.size || size == 0) return 0
-            val count = minOf(size.toLong(), video.size - offset, BLOCK_BYTES.toLong()).toInt()
+            if (offset >= length || size == 0) return 0
+            val count = minOf(size.toLong(), length - offset, BLOCK_BYTES.toLong()).toInt()
             if (start < 0 || offset < start || offset + count > start + buffer.size) {
                 try {
-                    val end = offset + minOf(BLOCK_BYTES.toLong(), video.size - offset) - 1
-                    val query = Request.Builder().url(video.api.url(video.path))
+                    val end = offset + minOf(BLOCK_BYTES.toLong(), length - offset) - 1
+                    val query = Request.Builder().url(api.url(path))
                         .header("Range", "bytes=$offset-$end").header("Accept-Encoding", "identity").build()
-                    val bytes = video.api.client.newCall(query).execute().use { response ->
-                        val expected = "bytes $offset-$end/${video.size}"
+                    val bytes = api.client.newCall(query).execute().use { response ->
+                        val expected = "bytes $offset-$end/$length"
                         if (response.code != 206 || response.header("Content-Range") != expected)
                             throw IOException("服务器没有返回匹配的原片字节区间。")
                         response.body?.source()?.readByteArray(end - offset + 1)
@@ -94,7 +88,7 @@ class OriginalVideoProvider : ContentProvider() {
                     throw ErrnoException("read", OsConstants.EIO)
                 }
             }
-            if (video.revoked) throw ErrnoException("read", OsConstants.EACCES)
+            if (revoked()) throw ErrnoException("read", OsConstants.EACCES)
             val from = (offset - start).toInt()
             buffer.copyInto(data, endIndex = from + count, startIndex = from)
             return count
@@ -133,6 +127,26 @@ class OriginalVideoProvider : ContentProvider() {
         private fun find(uri: Uri): Share? = synchronized(shares) {
             shares[uri.pathSegments.firstOrNull()]?.takeIf {
                 !it.revoked && it.expires > SystemClock.elapsedRealtime() && it.uri == uri
+            }
+        }
+
+        internal fun openEmbedded(context: Context, api: DeviceApi, entry: LibraryEntry, size: Long): ParcelFileDescriptor {
+            require(entry.kind == "video" && size > 0)
+            return openReader(context, RangeReader(api, "/api/media/${entry.id}/stream", size) { false })
+        }
+
+        private fun openReader(context: Context?, reader: RangeReader): ParcelFileDescriptor {
+            val storage = context?.getSystemService(StorageManager::class.java)
+                ?: throw FileNotFoundException("设备无法打开原片。")
+            if (openReaders.incrementAndGet() > MAX_READERS) {
+                openReaders.decrementAndGet()
+                throw FileNotFoundException("同时打开的原片过多。")
+            }
+            return try {
+                storage.openProxyFileDescriptor(ParcelFileDescriptor.MODE_READ_ONLY, reader, fileThread)
+            } catch (exception: Exception) {
+                openReaders.decrementAndGet()
+                throw FileNotFoundException("无法建立原片读取通道。").apply { initCause(exception) }
             }
         }
 

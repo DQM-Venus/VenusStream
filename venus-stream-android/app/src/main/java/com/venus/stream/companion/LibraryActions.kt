@@ -200,13 +200,14 @@ private fun DownloadRow(queue: DownloadQueue, task: DownloadTask) {
     val context = LocalContext.current
     var menu by remember(task.key) { mutableStateOf(false) }
     val percentage = downloadPercent(task.written, task.total)
+    val progress = if (task.total > 0 && task.state != DownloadState.Complete) " · $percentage%" else ""
+    val speed = task.speedLabel(context)?.let { " · $it" }.orEmpty()
     Row(Modifier.fillMaxWidth().heightIn(min = 72.dp), verticalAlignment = Alignment.CenterVertically) {
         Icon(ControlIcons.Download, null, Modifier.padding(start = 4.dp, end = 12.dp),
             tint = if (task.state == DownloadState.Complete) Amber else Muted)
         Column(Modifier.weight(1f).padding(vertical = 10.dp)) {
             Text(task.fileName, style = MaterialTheme.typography.bodyLarge, maxLines = 2, overflow = TextOverflow.Ellipsis)
-            Text(if (task.error.isNotBlank()) task.error else if (task.total > 0 && task.state != DownloadState.Complete)
-                "${task.state.label} · $percentage%" else task.state.label,
+            Text(task.error.ifBlank { task.state.label + progress + speed },
                 color = if (task.state == DownloadState.Failed) MaterialTheme.colorScheme.error else Muted,
                 style = MaterialTheme.typography.bodySmall)
             if (task.state == DownloadState.Running) {

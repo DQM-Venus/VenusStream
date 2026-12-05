@@ -16,6 +16,7 @@
 *.apk
 *.aab
 *.jar
+!/venus-stream-android/gradle/wrapper/gradle-wrapper.jar
 *.log
 *.log.*.gz
 *.sqlite
